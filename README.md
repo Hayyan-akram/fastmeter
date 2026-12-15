@@ -4,6 +4,12 @@ Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, writ
 
 ---
 
+## Team Walkthrough Video
+
+- **Setup & Demo Recording**: [Watch FastMeter Walkthrough Video (MP4)](https://github.com/fahadsy0d/fastmeter/releases/download/v0.1.0/FastMeter-Walkthrough.mp4) *(uploaded under Release `v0.1.0` assets to keep `git clone` fast)*
+
+---
+
 ## Highlights
 
 - **Instant Cold Boot & Low Footprint**:
