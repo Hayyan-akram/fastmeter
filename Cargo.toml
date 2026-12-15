@@ -1,0 +1,12 @@
+[package]
+name = "fastmeter"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-fast, lightweight Rainmeter-like desktop widget engine for Windows"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
