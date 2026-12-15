@@ -1,0 +1,47 @@
+﻿; FastMeter installer. Build with: ISCC installer\fastmeter.iss
+#define AppName "FastMeter"
+#define AppVersion "0.1.0"
+
+[Setup]
+; Fixed GUID so a newer installer upgrades the old install in place. Never change it.
+AppId={{47962241-CEFC-4281-AD99-27267373E7C6}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher=Fahad
+; Per-user install: no admin prompt, and the app can write next to its exe.
+PrivilegesRequired=lowest
+DefaultDirName={localappdata}\Programs\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+OutputDir=Output
+OutputBaseFilename=FastMeter-Setup-{#AppVersion}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+UninstallDisplayIcon={app}\fastmeter.exe
+ArchitecturesInstallIn64BitMode=x64compatible
+
+[Tasks]
+Name: "startup"; Description: "Start {#AppName} when I sign in to Windows"; Flags: checkedonce
+
+[Files]
+; The app is always replaced on update.
+Source: "..\target\release\fastmeter.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Skins and wallpapers: only copied if missing, so updates never overwrite user changes.
+Source: "..\assets\skins\*"; DestDir: "{app}\skins"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs uninsneveruninstall
+Source: "..\assets\wallpapers\*"; DestDir: "{app}\wallpapers"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs uninsneveruninstall
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\fastmeter.exe"
+Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "FastMeter"; ValueType: string; ValueData: """{app}\fastmeter.exe"""; Flags: uninsdeletevalue; Tasks: startup
+
+[Run]
+Filename: "{app}\fastmeter.exe"; Description: "Launch {#AppName} now"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{cmd}"; Parameters: "/C taskkill /F /IM fastmeter.exe"; Flags: runhidden; RunOnceId: "KillFastMeter"

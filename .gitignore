@@ -4,3 +4,4 @@ target_next/
 *.log
 *.key
 target_cc/
+installer/Output/
