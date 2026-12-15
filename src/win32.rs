@@ -49,6 +49,8 @@ pub const SPIF_SENDCHANGE: UINT = 0x0002;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_SIZE: UINT = 0x0005;
 pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_SYSCOMMAND: UINT = 0x0112;
+pub const SC_MINIMIZE: WPARAM = 0xF020;
 pub const WM_ERASEBKGND: UINT = 0x0014;
 pub const WM_DPICHANGED: UINT = 0x02E0;
 pub const WM_WINDOWPOSCHANGING: UINT = 0x0046;
@@ -104,6 +106,7 @@ pub const SW_HIDE: i32 = 0;
 
 // GWL / GWLP
 pub const GWL_EXSTYLE: i32 = -20;
+pub const GWLP_HWNDPARENT: i32 = -8;
 pub const GWLP_USERDATA: i32 = -21;
 
 // System metrics
@@ -772,6 +775,10 @@ unsafe extern "system" {
     pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
     pub fn SetParent(hWndChild: HWND, hWndNewParent: HWND) -> HWND;
     pub fn GetForegroundWindow() -> HWND;
+    pub fn GetShellWindow() -> HWND;
+    pub fn GetTopWindow(hWnd: HWND) -> HWND;
+    pub fn GetWindow(hWnd: HWND, uCmd: UINT) -> HWND;
+    pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn IsZoomed(hWnd: HWND) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;

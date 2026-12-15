@@ -177,6 +177,40 @@ pub fn restore_desktop_wallpaper() {
     }
 }
 
+/// Find the top-level shell window hosting desktop icons (`Progman` on Win11 RaisedDesktop,
+/// or `WorkerW` containing `SHELLDLL_DefView` on classic Windows 10) so desktop widgets
+/// owned by it survive `Win + D` (Show Desktop).
+pub fn find_desktop_owner() -> HWND {
+    struct OwnerSearch {
+        def_view_cls: Vec<u16>,
+        owner: HWND,
+    }
+    unsafe extern "system" fn enum_owner(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lparam as *mut OwnerSearch) };
+        let dv = unsafe { FindWindowExW(hwnd, 0, s.def_view_cls.as_ptr(), ptr::null()) };
+        if dv != 0 {
+            s.owner = hwnd;
+            return FALSE;
+        }
+        TRUE
+    }
+    let mut search = OwnerSearch {
+        def_view_cls: to_wide("SHELLDLL_DefView"),
+        owner: 0,
+    };
+    unsafe {
+        EnumWindows(enum_owner, &mut search as *mut OwnerSearch as LPARAM);
+    }
+    if search.owner != 0 {
+        return search.owner;
+    }
+    let shell = unsafe { GetShellWindow() };
+    if shell != 0 {
+        return shell;
+    }
+    find_progman()
+}
+
 pub fn check_pause_reason(
     user_paused: bool,
     pause_on_fullscreen: bool,
@@ -287,5 +321,60 @@ fn window_class_name(hwnd: HWND) -> String {
         String::from_utf16_lossy(&buf[..len as usize])
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_desktop_owner_keeps_owned_popup_above_owner() {
+        let owner = find_desktop_owner();
+        if owner == 0 {
+            return;
+        }
+        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+        let cls = to_wide("Static");
+        let title = to_wide("FastMeterOwnerTest");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                owner,
+                0,
+                hinst,
+                ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        unsafe {
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+
+        // Verify HWND_BOTTOM on an owned WS_POPUP still stays strictly above `owner` in Z-order.
+        let mut cur = unsafe { GetTopWindow(0) };
+        let mut idx = 0usize;
+        let mut widget_idx = None;
+        let mut owner_idx = None;
+        while cur != 0 && idx < 2000 {
+            if cur == hwnd {
+                widget_idx = Some(idx);
+            } else if cur == owner {
+                owner_idx = Some(idx);
+            }
+            cur = unsafe { GetWindow(cur, 2 /* GW_HWNDNEXT */) };
+            idx += 1;
+        }
+        unsafe { DestroyWindow(hwnd) };
+        if let (Some(wi), Some(oi)) = (widget_idx, owner_idx) {
+            assert!(wi < oi, "owned widget Z-order ({wi}) must remain above desktop owner ({oi})");
+        }
     }
 }

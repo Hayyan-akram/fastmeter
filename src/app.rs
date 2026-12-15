@@ -469,6 +469,7 @@ impl AppState {
 
         let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
         let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+        let desktop_owner = crate::desktop_host::find_desktop_owner();
 
         // Create HWNDs for enabled skins
         for skin in enabled_skins {
@@ -489,6 +490,11 @@ impl AppState {
             if skin.click_through {
                 ex_style |= WS_EX_TRANSPARENT;
             }
+            let owner_hwnd = if skin.position == PositionMode::Desktop {
+                desktop_owner
+            } else {
+                0
+            };
 
             let title = to_wide(&format!("FastMeter - {}", skin.name));
             let hwnd = unsafe {
@@ -501,7 +507,7 @@ impl AppState {
                     0,
                     skin.width,
                     skin.height,
-                    0,
+                    owner_hwnd,
                     0,
                     self.hinstance,
                     ptr::null(),
@@ -781,6 +787,17 @@ impl AppState {
             if let Some(ref wp) = self.wallpaper {
                 wp.update_telemetry(self.sampler.cpu_pct, self.sampler.media.is_playing);
             }
+            for w in &self.widgets {
+                if w.skin.position == PositionMode::Desktop {
+                    let cur_owner = unsafe { GetWindowLongPtrW(w.hwnd, GWLP_HWNDPARENT) };
+                    if cur_owner == 0 || unsafe { IsWindow(cur_owner) } == 0 {
+                        let new_owner = crate::desktop_host::find_desktop_owner();
+                        if new_owner != 0 {
+                            unsafe { SetWindowLongPtrW(w.hwnd, GWLP_HWNDPARENT, new_owner) };
+                        }
+                    }
+                }
+            }
             self.last_shared_tick_ms = now_ms;
         }
         let w = unsafe { &mut *widget_ptr };
@@ -839,6 +856,17 @@ impl AppState {
                 }
             };
             unsafe {
+                if !self.peeking && w.skin.position != PositionMode::Topmost {
+                    SetWindowPos(
+                        w.hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
                 SetWindowPos(
                     w.hwnd,
                     insert_after,
@@ -1875,6 +1903,15 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_TIMER if wparam == TIMER_WIDGET_UPDATE => {
             unsafe { (*app_ptr).tick_widget(widget_ptr) };
             0
+        }
+        WM_SYSCOMMAND => {
+            let w = unsafe { &*widget_ptr };
+            if w.skin.position == PositionMode::Desktop
+                && (wparam & 0xFFF0) == SC_MINIMIZE
+            {
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_WINDOWPOSCHANGING => {
             let app = unsafe { &*app_ptr };
