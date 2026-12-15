@@ -34,6 +34,8 @@ pub enum CcAction {
     SelectWallpaper(String),
     // Widgets
     ToggleLockAll,
+    CycleGridSnap,
+    AutoAlignWidgets,
     ReloadSkins,
     OpenSkinsDir,
     ToggleSkinEnabled(usize),
@@ -63,6 +65,7 @@ pub struct CcViewModel<'a> {
     pub peeking: bool,
     pub panel_visible: bool,
     pub global_locked: bool,
+    pub grid_snap_px: u32,
     pub boot_ms: f64,
     pub app_mem_mb: f64,
     pub skins: &'a [SkinConfig],
@@ -620,33 +623,60 @@ fn render_widgets_tab(
     w: f32,
     s: f32,
 ) -> f32 {
-    // Top action bar
+    // Top action bar (clean 468px fit)
     draw_pill_button(
         g,
         cache,
         cc,
         x,
         y,
-        142.0,
+        108.0,
         30.0,
-        if vm.global_locked {
-            "Positions Locked"
-        } else {
-            "Lock Positions"
-        },
+        if vm.global_locked { "Locked" } else { "Lock Drag" },
         vm.global_locked,
         vm.hovered_idx,
         CcAction::ToggleLockAll,
+    );
+    let grid_label = match vm.grid_snap_px {
+        0 => "Grid: Off",
+        20 => "Grid: 20px",
+        _ => "Grid: 12px",
+    };
+    draw_pill_button(
+        g,
+        cache,
+        cc,
+        x + 116.0,
+        y,
+        96.0,
+        30.0,
+        grid_label,
+        vm.grid_snap_px > 0,
+        vm.hovered_idx,
+        CcAction::CycleGridSnap,
     );
     draw_pill_button(
         g,
         cache,
         cc,
-        x + 152.0,
+        x + 220.0,
         y,
-        118.0,
+        92.0,
         30.0,
-        "Reload Skins",
+        "Auto-Align",
+        false,
+        vm.hovered_idx,
+        CcAction::AutoAlignWidgets,
+    );
+    draw_pill_button(
+        g,
+        cache,
+        cc,
+        x + 320.0,
+        y,
+        70.0,
+        30.0,
+        "Reload",
         false,
         vm.hovered_idx,
         CcAction::ReloadSkins,
@@ -655,11 +685,11 @@ fn render_widgets_tab(
         g,
         cache,
         cc,
-        x + 280.0,
+        x + 398.0,
         y,
-        142.0,
+        70.0,
         30.0,
-        "Open Skins Folder",
+        "Folder",
         false,
         vm.hovered_idx,
         CcAction::OpenSkinsDir,
@@ -1375,6 +1405,7 @@ mod tests {
             peeking: false,
             panel_visible: true,
             global_locked: false,
+            grid_snap_px: 12,
             boot_ms: 28.4,
             app_mem_mb: 7.2,
             skins: &skins,
@@ -1416,6 +1447,14 @@ mod tests {
             .hit_boxes
             .iter()
             .any(|h| h.action == CcAction::ToggleSkinEnabled(0)));
+        assert!(cc
+            .hit_boxes
+            .iter()
+            .any(|h| h.action == CcAction::CycleGridSnap));
+        assert!(cc
+            .hit_boxes
+            .iter()
+            .any(|h| h.action == CcAction::AutoAlignWidgets));
         assert!(cc
             .hit_boxes
             .iter()

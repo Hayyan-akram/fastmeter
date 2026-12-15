@@ -28,7 +28,8 @@ Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, writ
 - **FastMeter Control Center (`Ctrl + Alt + O` or tray left-click)**:
   - Allocates on demand and frees memory when closed (`Esc` or `×`) — zero impact on boot speed.
   - **Wallpapers**: 2-column visual gallery, pause/power toggles, open `wallpapers\` folder.
-  - **Widgets**: Toggle widgets on/off, toggle click-through, lock positions, resize (`85%` / `100%` / `115%` / `130%`), reload skins.
+  - **Widgets**: Toggle widgets on/off, toggle click-through, lock drag, cycle snap grid (`12px` / `20px` / `Off`), 1-click **Auto-Align**, resize (`85%` / `100%` / `115%` / `130%`), reload skins.
+  - **Widget Alignment Grid**: Dragging a widget shows a subtle transient grid + magnetic edge/spacing guide lines (hold `Alt` while dragging for free micro-placement).
   - **System & Keys**: Windows boot startup toggles, shortcut cheatsheet, live boot/RAM stats, and 1-click **Check Updates / Install** (WinHTTP + SHA-256 verification).
 
 ---
@@ -66,6 +67,7 @@ Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, writ
 | `src/audio.rs` | Lazy WASAPI loopback capture and 1024-pt FFT separated into `BASS`, `VOICE`, `OTHERS` |
 | `src/renderer.rs` | Per-pixel alpha GDI+ widget renderer (cards, graphs, dials, cover art, waveform, dynamic buttons) |
 | `src/control_center.rs` | On-demand GDI+ Control Center dashboard UI |
+| `src/grid.rs` | Snap-to-grid math, smart widget alignment guides, auto-arrange, and transient drag overlay |
 | `src/updater.rs` | WinHTTP `version.json` checker, pure-Rust SHA-256 verifier, and silent installer runner |
 | `src/app.rs` | Window manager, adaptive animation timers, system tray, global hotkeys, and startup helpers |
 

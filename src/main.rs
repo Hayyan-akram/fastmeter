@@ -5,6 +5,7 @@ mod audio;
 mod control_center;
 mod desktop_host;
 mod devices;
+mod grid;
 mod ini;
 mod media;
 mod metrics;

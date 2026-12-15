@@ -72,6 +72,8 @@ pub const WM_TRAYICON: UINT = WM_APP + 1;
 pub const WM_OPEN_CONTROL_CENTER: UINT = WM_APP + 2;
 pub const WM_UPDATE_NOTIFY: UINT = WM_APP + 3;
 pub const VK_ESCAPE: WPARAM = 0x1B;
+pub const VK_MENU: i32 = 0x12;
+pub const SPI_GETWORKAREA: UINT = 0x0030;
 
 // Hotkey modifiers & Media Virtual Keys
 pub const MOD_ALT: UINT = 0x0001;
@@ -716,6 +718,7 @@ unsafe extern "system" {
     pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn GetKeyState(nVirtKey: i32) -> i16;
     pub fn SetCapture(hWnd: HWND) -> HWND;
     pub fn ReleaseCapture() -> BOOL;
     pub fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: UINT, lpTimerFunc: *const c_void) -> usize;

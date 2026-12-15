@@ -5,6 +5,9 @@ use crate::control_center::{
     render_control_center, CcAction, CcTab, CcViewModel, ControlCenterWindow, CC_CLASS, CC_HEIGHT,
     CC_WIDTH,
 };
+use crate::grid::{
+    compute_auto_arrange, compute_snap, query_work_area, GridOverlay, SnapRect, GRID_OVERLAY_CLASS,
+};
 use crate::ini::{load_skins_from_dir, update_widget_keys_in_ini};
 use crate::media::{send_media_action, MediaAction, MediaWatcher};
 use crate::metrics::{evaluate_measures, MeasureSample, SnapshotContext, SystemSampler};
@@ -57,6 +60,8 @@ const CMD_WP_BATTERY_PAUSE: usize = 1024;
 const CMD_WP_OPEN_DIR: usize = 1025;
 const CMD_CONTROL_CENTER: usize = 1026;
 const CMD_INSTALL_UPDATE: usize = 1027;
+const CMD_GRID_TOGGLE: usize = 1028;
+const CMD_AUTO_ALIGN: usize = 1029;
 const CMD_EXIT: usize = 1005;
 const CMD_WIDGET_CLICKTHROUGH: usize = 1006;
 const CMD_WIDGET_HIDE: usize = 1007;
@@ -113,6 +118,8 @@ pub struct AppState {
     pub control_center: Option<ControlCenterWindow>,
     pub updater: UpdateController,
     pub last_notified_update: Option<String>,
+    pub grid_snap_px: u32,
+    pub grid_overlay: Option<GridOverlay>,
     pub peeking: bool,
     pub panel_visible: bool,
     pub last_shared_tick_ms: u64,
@@ -126,6 +133,7 @@ pub struct AppState {
     pub widget_class_wide: Vec<u16>,
     pub tray_class_wide: Vec<u16>,
     pub cc_class_wide: Vec<u16>,
+    pub grid_class_wide: Vec<u16>,
 }
 
 impl AppState {
@@ -157,6 +165,8 @@ impl AppState {
             control_center: None,
             updater: UpdateController::new(),
             last_notified_update: None,
+            grid_snap_px: 12,
+            grid_overlay: None,
             peeking: false,
             panel_visible: true,
             last_shared_tick_ms: now_ms,
@@ -170,6 +180,7 @@ impl AppState {
             widget_class_wide: to_wide(WIDGET_CLASS),
             tray_class_wide: to_wide(TRAY_CLASS),
             cc_class_wide: to_wide(CC_CLASS),
+            grid_class_wide: to_wide(GRID_OVERLAY_CLASS),
         }
     }
 
@@ -222,6 +233,22 @@ impl AppState {
             hIconSm: 0,
         };
         unsafe { RegisterClassExW(&wc_cc) };
+
+        let wc_grid = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
+            style: 0,
+            lpfnWndProc: DefWindowProcW,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: self.hinstance,
+            hIcon: 0,
+            hCursor: arrow,
+            hbrBackground: 0,
+            lpszMenuName: ptr::null(),
+            lpszClassName: self.grid_class_wide.as_ptr(),
+            hIconSm: 0,
+        };
+        unsafe { RegisterClassExW(&wc_grid) };
     }
 
     pub fn create_tray_window(&mut self) {
@@ -910,6 +937,20 @@ impl AppState {
             CMD_LOCK_ALL,
             "Lock All Widgets",
         );
+        append_menu_item(
+            menu,
+            MF_STRING | if self.grid_snap_px > 0 { MF_CHECKED } else { 0 },
+            CMD_GRID_TOGGLE,
+            &format!(
+                "Snap to Grid ({})",
+                match self.grid_snap_px {
+                    0 => "Off",
+                    20 => "20px",
+                    _ => "12px",
+                }
+            ),
+        );
+        append_menu_item(menu, MF_STRING, CMD_AUTO_ALIGN, "Auto-Align Widgets");
         append_menu_item(menu, MF_STRING, CMD_OPEN_SKINS, "Open Skins Folder");
 
         // Live Wallpaper Submenu
@@ -1071,6 +1112,20 @@ impl AppState {
         );
         append_menu_item(
             menu,
+            MF_STRING | if self.grid_snap_px > 0 { MF_CHECKED } else { 0 },
+            CMD_GRID_TOGGLE,
+            &format!(
+                "Snap to Grid ({})",
+                match self.grid_snap_px {
+                    0 => "Off",
+                    20 => "20px",
+                    _ => "12px",
+                }
+            ),
+        );
+        append_menu_item(menu, MF_STRING, CMD_AUTO_ALIGN, "Auto-Align Widgets");
+        append_menu_item(
+            menu,
             MF_STRING | if click_through { MF_CHECKED } else { 0 },
             CMD_WIDGET_CLICKTHROUGH,
             &format!("Click-Through ({skin_name})"),
@@ -1149,6 +1204,8 @@ impl AppState {
             CMD_TOGGLE_HIDE => self.toggle_panel_visibility(),
             CMD_RELOAD => self.reload_skins(false),
             CMD_LOCK_ALL => self.global_locked = !self.global_locked,
+            CMD_GRID_TOGGLE => self.cycle_grid_snap(),
+            CMD_AUTO_ALIGN => self.auto_align_widgets(),
             CMD_OPEN_SKINS => open_folder_in_explorer(&self.skins_dir),
             CMD_AUTOSTART => toggle_autostart(),
             CMD_LOGON_TASK => toggle_logon_task(),
@@ -1370,6 +1427,7 @@ impl AppState {
             peeking: self.peeking,
             panel_visible: self.panel_visible,
             global_locked: self.global_locked,
+            grid_snap_px: self.grid_snap_px,
             boot_ms: self.boot_ms,
             app_mem_mb,
             skins: &self.all_skins,
@@ -1437,6 +1495,8 @@ impl AppState {
                 }
             }
             CcAction::ToggleLockAll => self.global_locked = !self.global_locked,
+            CcAction::CycleGridSnap => self.cycle_grid_snap(),
+            CcAction::AutoAlignWidgets => self.auto_align_widgets(),
             CcAction::ReloadSkins => {
                 self.reload_skins(false);
                 self.wallpaper_files = list_wallpapers(&self.wallpapers_dir);
@@ -1489,6 +1549,51 @@ impl AppState {
             }
         }
         self.repaint_control_center();
+    }
+
+    pub fn cycle_grid_snap(&mut self) {
+        self.grid_snap_px = match self.grid_snap_px {
+            12 => 20,
+            20 => 0,
+            _ => 12,
+        };
+    }
+
+    pub fn auto_align_widgets(&mut self) {
+        if self.widgets.is_empty() {
+            return;
+        }
+        let work = query_work_area();
+        let dpi_scale = self.widgets[0].dpi_scale;
+        let sizes: Vec<(i32, i32)> = self
+            .widgets
+            .iter()
+            .map(|w| (w.surface.width, w.surface.height))
+            .collect();
+        let positions = compute_auto_arrange(&sizes, work, dpi_scale);
+        for (w, (nx, ny)) in self.widgets.iter_mut().zip(positions) {
+            w.screen_x = nx;
+            w.screen_y = ny;
+            unsafe {
+                SetWindowPos(
+                    w.hwnd,
+                    0,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let lx = to_logical_coord(nx, w.dpi_scale);
+            let ly = to_logical_coord(ny, w.dpi_scale);
+            w.skin.x = lx;
+            w.skin.y = ly;
+            let _ = update_widget_keys_in_ini(
+                &w.skin.path,
+                &[("X", lx.to_string()), ("Y", ly.to_string())],
+            );
+        }
     }
 }
 
@@ -1822,6 +1927,35 @@ unsafe extern "system" fn widget_wnd_proc(
                     x: pt.x - w.screen_x,
                     y: pt.y - w.screen_y,
                 };
+                if app.grid_overlay.is_none() {
+                    if let Some(mut ov) = GridOverlay::create(
+                        app.hinstance,
+                        &app.grid_class_wide,
+                        w.dpi_scale,
+                    ) {
+                        let drag_rect = SnapRect {
+                            x: w.screen_x,
+                            y: w.screen_y,
+                            w: w.surface.width,
+                            h: w.surface.height,
+                        };
+                        let alt_bypass = unsafe { GetKeyState(VK_MENU) } < 0;
+                        let snap = crate::grid::SnapResult {
+                            x: w.screen_x,
+                            y: w.screen_y,
+                            guides: Vec::new(),
+                            snapped_kind: None,
+                        };
+                        ov.render(
+                            app.grid_snap_px,
+                            drag_rect,
+                            &snap,
+                            alt_bypass,
+                            &mut app.render_cache,
+                        );
+                        app.grid_overlay = Some(ov);
+                    }
+                }
             }
             0
         }
@@ -1831,8 +1965,39 @@ unsafe extern "system" fn widget_wnd_proc(
             if w.dragging {
                 let mut pt = POINT::default();
                 unsafe { GetCursorPos(&mut pt) };
-                w.screen_x = pt.x - w.drag_offset.x;
-                w.screen_y = pt.y - w.drag_offset.y;
+                let raw_x = pt.x - w.drag_offset.x;
+                let raw_y = pt.y - w.drag_offset.y;
+
+                let mut others = Vec::with_capacity(app.widgets.len());
+                for other in &app.widgets {
+                    if other.hwnd != hwnd {
+                        others.push(SnapRect {
+                            x: other.screen_x,
+                            y: other.screen_y,
+                            w: other.surface.width,
+                            h: other.surface.height,
+                        });
+                    }
+                }
+                let work_rect = app
+                    .grid_overlay
+                    .as_ref()
+                    .map(|ov| ov.work_rect)
+                    .unwrap_or_else(query_work_area);
+                let alt_bypass = unsafe { GetKeyState(VK_MENU) } < 0;
+                let snap = compute_snap(
+                    raw_x,
+                    raw_y,
+                    w.surface.width,
+                    w.surface.height,
+                    work_rect,
+                    w.dpi_scale,
+                    app.grid_snap_px,
+                    &others,
+                    alt_bypass,
+                );
+                w.screen_x = snap.x;
+                w.screen_y = snap.y;
                 unsafe {
                     SetWindowPos(
                         hwnd,
@@ -1842,6 +2007,21 @@ unsafe extern "system" fn widget_wnd_proc(
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if let Some(ref mut ov) = app.grid_overlay {
+                    let drag_rect = SnapRect {
+                        x: w.screen_x,
+                        y: w.screen_y,
+                        w: w.surface.width,
+                        h: w.surface.height,
+                    };
+                    ov.render(
+                        app.grid_snap_px,
+                        drag_rect,
+                        &snap,
+                        alt_bypass,
+                        &mut app.render_cache,
                     );
                 }
             } else {
@@ -1876,10 +2056,12 @@ unsafe extern "system" fn widget_wnd_proc(
             0
         }
         WM_LBUTTONUP => {
+            let app = unsafe { &mut *app_ptr };
             let w = unsafe { &mut *widget_ptr };
             if w.dragging {
                 w.dragging = false;
                 unsafe { ReleaseCapture() };
+                app.grid_overlay = None;
                 let lx = to_logical_coord(w.screen_x, w.dpi_scale);
                 let ly = to_logical_coord(w.screen_y, w.dpi_scale);
                 w.skin.x = lx;
@@ -1892,8 +2074,10 @@ unsafe extern "system" fn widget_wnd_proc(
             0
         }
         0x0215 /* WM_CAPTURECHANGED */ => {
+            let app = unsafe { &mut *app_ptr };
             let w = unsafe { &mut *widget_ptr };
             w.dragging = false;
+            app.grid_overlay = None;
             0
         }
         WM_RBUTTONUP => {
