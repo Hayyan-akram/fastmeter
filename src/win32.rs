@@ -141,6 +141,8 @@ pub const NIM_DELETE: DWORD = 0x0000_0002;
 pub const NIF_MESSAGE: UINT = 0x0000_0001;
 pub const NIF_ICON: UINT = 0x0000_0002;
 pub const NIF_TIP: UINT = 0x0000_0004;
+pub const NIF_INFO: UINT = 0x0000_0010;
+pub const NIIF_INFO: DWORD = 0x0000_0001;
 
 // DPI Awareness
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;

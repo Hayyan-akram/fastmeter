@@ -47,7 +47,7 @@ Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, writ
    - Drag any unlocked widget to move it (`X`/`Y` saves automatically); right-click a widget or tray icon for quick options.
 
 ### Updating
-- **Inside the app**: Open **Control Center (`Ctrl + Alt + O`) → System & Keys → Check Updates** → **Install** (downloads from GitHub Releases, verifies SHA-256, closes cleanly, upgrades in place keeping custom skins/wallpapers, and relaunches).
+- **Automatic check & 1-click install**: FastMeter checks GitHub Releases silently 5 seconds after boot (zero boot slowdown) and shows a tray toast + **Install Update** option in the tray menu and **Control Center (`Ctrl + Alt + O`) → System & Keys**. Clicking **Install** downloads `FastMeter-Setup-*.exe`, verifies SHA-256, closes cleanly, upgrades in place keeping custom skins/wallpapers, and relaunches.
 - **Manual**: Double-clicking any newer `FastMeter-Setup-*.exe` upgrades in place automatically without overwriting custom skins or wallpapers.
 
 ---
@@ -87,12 +87,16 @@ Run startup benchmark or live diagnostics:
 .\target\release\fastmeter.exe --probe-desktop | Out-String
 ```
 
-Package a new release (`Setup.exe` + portable `.zip` + `version.json` with SHA-256):
+Publish a new release automatically via GitHub Actions (builds `FastMeter-Setup-<ver>.exe`, `fastmeter.exe`, portable `.zip`, and `version.json`):
+```powershell
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+Or build the local installer/zip package offline into `C:\Dev\fastmeter-share\`:
 ```powershell
 .\scripts\release.ps1 -Version 0.1.1 -Notes "Your release notes"
 ```
-
-Then create release `v0.1.1` on GitHub (`https://github.com/fahadsy0d/fastmeter/releases`) and upload `FastMeter-Setup-0.1.1.exe` + `version.json` from `C:\Dev\fastmeter-share\`.
 
 ---
 

@@ -28,6 +28,8 @@ const TRAY_ICON_ID: UINT = 1;
 const TIMER_WIDGET_UPDATE: usize = 1;
 const TIMER_POST_BOOT_REFRESH: usize = 2;
 const TIMER_MEDIA_NUDGE: usize = 3;
+const TIMER_AUTO_UPDATE_INIT: usize = 4;
+const TIMER_AUTO_UPDATE_PERIODIC: usize = 5;
 
 const HOTKEY_PEEK: i32 = 1;
 const HOTKEY_TOGGLE_HIDE: i32 = 2;
@@ -54,6 +56,7 @@ const CMD_WP_BATTERY_THROTTLE: usize = 1023;
 const CMD_WP_BATTERY_PAUSE: usize = 1024;
 const CMD_WP_OPEN_DIR: usize = 1025;
 const CMD_CONTROL_CENTER: usize = 1026;
+const CMD_INSTALL_UPDATE: usize = 1027;
 const CMD_EXIT: usize = 1005;
 const CMD_WIDGET_CLICKTHROUGH: usize = 1006;
 const CMD_WIDGET_HIDE: usize = 1007;
@@ -109,6 +112,7 @@ pub struct AppState {
     pub wallpaper: Option<WallpaperManager>,
     pub control_center: Option<ControlCenterWindow>,
     pub updater: UpdateController,
+    pub last_notified_update: Option<String>,
     pub peeking: bool,
     pub panel_visible: bool,
     pub last_shared_tick_ms: u64,
@@ -152,6 +156,7 @@ impl AppState {
             wallpaper: None,
             control_center: None,
             updater: UpdateController::new(),
+            last_notified_update: None,
             peeking: false,
             panel_visible: true,
             last_shared_tick_ms: now_ms,
@@ -625,6 +630,58 @@ impl AppState {
         if self.tray_hwnd != 0 && (self.need_net || self.need_devices || self.need_media) {
             unsafe { SetTimer(self.tray_hwnd, TIMER_POST_BOOT_REFRESH, 120, ptr::null()) };
         }
+        // Delay first silent auto-update check 5.5s after boot so cold boot stays instant.
+        if self.tray_hwnd != 0 {
+            unsafe {
+                SetTimer(self.tray_hwnd, TIMER_AUTO_UPDATE_INIT, 5500, ptr::null());
+                SetTimer(self.tray_hwnd, TIMER_AUTO_UPDATE_PERIODIC, 14_400_000, ptr::null());
+            }
+        }
+    }
+
+    fn trigger_background_update_check(&self) {
+        let app_dir = self
+            .skins_dir
+            .parent()
+            .unwrap_or(&self.skins_dir)
+            .to_path_buf();
+        self.updater.check_async(app_dir, self.tray_hwnd);
+    }
+
+    fn show_update_toast(&mut self, version: &str) {
+        if self.tray_hwnd == 0 {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as DWORD,
+            hWnd: self.tray_hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: 0,
+            szTip: [0; 128],
+            dwState: 0,
+            dwStateMask: 0,
+            szInfo: [0; 256],
+            uVersion: 0,
+            szInfoTitle: [0; 64],
+            dwInfoFlags: NIIF_INFO,
+            guidItem: [0; 16],
+            hBalloonIcon: 0,
+        };
+        let tip = format!("FastMeter | Update v{version} ready");
+        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = src;
+        }
+        let title = format!("FastMeter v{version} available");
+        for (dst, src) in nid.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+            *dst = src;
+        }
+        let body = "Right-click tray or press Ctrl+Alt+O -> System & Keys to install automatically.";
+        for (dst, src) in nid.szInfo.iter_mut().zip(body.encode_utf16()) {
+            *dst = src;
+        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
     pub fn refresh_all_widgets_now(&mut self) {
@@ -817,6 +874,15 @@ impl AppState {
             return;
         }
 
+        if let UpdateStatus::Available(m) = self.updater.snapshot() {
+            append_menu_item(
+                menu,
+                MF_STRING | MF_CHECKED,
+                CMD_INSTALL_UPDATE,
+                &format!("Install Update (v{})", m.version),
+            );
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+        }
         append_menu_item(
             menu,
             MF_STRING,
@@ -967,6 +1033,15 @@ impl AppState {
             (w.skin.name.clone(), w.skin.click_through, w.skin.scale)
         };
 
+        if let UpdateStatus::Available(m) = self.updater.snapshot() {
+            append_menu_item(
+                menu,
+                MF_STRING | MF_CHECKED,
+                CMD_INSTALL_UPDATE,
+                &format!("Install Update (v{})", m.version),
+            );
+            unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+        }
         append_menu_item(
             menu,
             MF_STRING,
@@ -1057,6 +1132,15 @@ impl AppState {
     fn handle_menu_command(&mut self, cmd: usize, widget_ptr: Option<*mut WidgetInstance>) {
         match cmd {
             0 => return,
+            CMD_INSTALL_UPDATE => {
+                if let UpdateStatus::Available(m) = self.updater.snapshot() {
+                    self.updater.download_and_install_async(m, self.tray_hwnd);
+                }
+                if self.control_center.is_some() {
+                    self.repaint_control_center();
+                }
+                return;
+            }
             CMD_CONTROL_CENTER => {
                 self.open_control_center();
                 return;
@@ -1593,11 +1677,27 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe { PostQuitMessage(0) };
             } else {
                 unsafe {
-                    if (*app_ptr).control_center.is_some() {
-                        (*app_ptr).repaint_control_center();
+                    let app = &mut *app_ptr;
+                    if let UpdateStatus::Available(m) = app.updater.snapshot() {
+                        if app.last_notified_update.as_deref() != Some(m.version.as_str()) {
+                            app.last_notified_update = Some(m.version.clone());
+                            app.show_update_toast(&m.version);
+                        }
+                    }
+                    if app.control_center.is_some() {
+                        app.repaint_control_center();
                     }
                 }
             }
+            return 0;
+        } else if msg == WM_TIMER && wparam == TIMER_AUTO_UPDATE_INIT {
+            unsafe {
+                KillTimer(hwnd, TIMER_AUTO_UPDATE_INIT);
+                (*app_ptr).trigger_background_update_check();
+            }
+            return 0;
+        } else if msg == WM_TIMER && wparam == TIMER_AUTO_UPDATE_PERIODIC {
+            unsafe { (*app_ptr).trigger_background_update_check() };
             return 0;
         } else if msg == WM_TIMER && wparam == TIMER_POST_BOOT_REFRESH {
             unsafe {
