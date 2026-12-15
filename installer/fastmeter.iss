@@ -1,12 +1,16 @@
 ﻿; FastMeter installer. Build with: ISCC installer\fastmeter.iss
 #define AppName "FastMeter"
 #define AppVersion "0.1.0"
+#ifndef ExePath
+  #define ExePath "..\target\release\fastmeter.exe"
+#endif
 
 [Setup]
 ; Fixed GUID so a newer installer upgrades the old install in place. Never change it.
 AppId={{47962241-CEFC-4281-AD99-27267373E7C6}
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
 AppPublisher=Fahad
 ; Per-user install: no admin prompt, and the app can write next to its exe.
 PrivilegesRequired=lowest
@@ -28,7 +32,9 @@ Name: "startup"; Description: "Start {#AppName} when I sign in to Windows"; Flag
 
 [Files]
 ; The app is always replaced on update.
-Source: "..\target\release\fastmeter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ExePath}"; DestDir: "{app}"; Flags: ignoreversion
+; Optional update feed config (when bundled)
+Source: "..\assets\update.ini"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; Skins and wallpapers: only copied if missing, so updates never overwrite user changes.
 Source: "..\assets\skins\*"; DestDir: "{app}\skins"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs uninsneveruninstall
 Source: "..\assets\wallpapers\*"; DestDir: "{app}\wallpapers"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs uninsneveruninstall

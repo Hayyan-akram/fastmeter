@@ -10,6 +10,7 @@ use crate::media::{send_media_action, MediaAction, MediaWatcher};
 use crate::metrics::{evaluate_measures, MeasureSample, SnapshotContext, SystemSampler};
 use crate::renderer::{render_skin, RenderCache};
 use crate::skin::{ButtonAction, MeasureKind, MeterKind, PositionMode, SkinConfig};
+use crate::updater::{UpdateController, UpdateStatus};
 use crate::wallpaper::{list_wallpapers, WallpaperManager};
 use crate::win32::*;
 use std::collections::HashMap;
@@ -107,6 +108,7 @@ pub struct AppState {
     pub audio_bands: AudioBands,
     pub wallpaper: Option<WallpaperManager>,
     pub control_center: Option<ControlCenterWindow>,
+    pub updater: UpdateController,
     pub peeking: bool,
     pub panel_visible: bool,
     pub last_shared_tick_ms: u64,
@@ -149,6 +151,7 @@ impl AppState {
             audio_bands: AudioBands::default(),
             wallpaper: None,
             control_center: None,
+            updater: UpdateController::new(),
             peeking: false,
             panel_visible: true,
             last_shared_tick_ms: now_ms,
@@ -360,12 +363,15 @@ impl AppState {
     }
 
     pub fn reload_skins(&mut self, is_initial_boot: bool) {
-        // Destroy existing widgets
+        // Destroy existing widgets and free their WidgetLink allocations
         for w in self.widgets.drain(..) {
             if w.hwnd != 0 {
                 unsafe {
                     KillTimer(w.hwnd, TIMER_WIDGET_UPDATE);
-                    SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, 0);
+                    let link_ptr = SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, 0) as *mut WidgetLink;
+                    if !link_ptr.is_null() {
+                        drop(Box::from_raw(link_ptr));
+                    }
                     DestroyWindow(w.hwnd);
                 }
             }
@@ -484,8 +490,8 @@ impl AppState {
                 continue;
             };
 
-            let sx = resolve_coord(skin.x, screen_w, dpi_scale);
-            let sy = resolve_coord(skin.y, screen_h, dpi_scale);
+            let sx = resolve_clamped_coord(skin.x, screen_w, phys_w, dpi_scale);
+            let sy = resolve_clamped_coord(skin.y, screen_h, phys_h, dpi_scale);
             let has_audio_bands = skin
                 .meters
                 .iter()
@@ -1260,6 +1266,7 @@ impl AppState {
         let app_mem_mb = SnapshotContext::capture().get_app_mem_mb();
         let logon_task_enabled = is_logon_task_enabled();
         let reg_startup_enabled = is_autostart_enabled();
+        let update_status = self.updater.snapshot();
 
         let Some(ref mut cc) = self.control_center else {
             return;
@@ -1288,6 +1295,7 @@ impl AppState {
             wp_files: &self.wallpaper_files,
             logon_task_enabled,
             reg_startup_enabled,
+            update_status: &update_status,
         };
         render_control_center(cc, &vm, &mut self.render_cache);
     }
@@ -1382,6 +1390,19 @@ impl AppState {
             }
             CcAction::ToggleLogonTask => toggle_logon_task(),
             CcAction::ToggleRegistryStartup => toggle_autostart(),
+            CcAction::CheckUpdates => {
+                let app_dir = self
+                    .skins_dir
+                    .parent()
+                    .unwrap_or(&self.skins_dir)
+                    .to_path_buf();
+                self.updater.check_async(app_dir, self.tray_hwnd);
+            }
+            CcAction::InstallUpdate => {
+                if let UpdateStatus::Available(m) = self.updater.snapshot() {
+                    self.updater.download_and_install_async(m, self.tray_hwnd);
+                }
+            }
         }
         self.repaint_control_center();
     }
@@ -1400,6 +1421,13 @@ fn resolve_coord(val: i32, screen_dim: i32, dpi_scale: f32) -> i32 {
     } else {
         scaled
     }
+}
+
+#[inline]
+fn resolve_clamped_coord(val: i32, screen_dim: i32, widget_dim: i32, dpi_scale: f32) -> i32 {
+    let raw = resolve_coord(val, screen_dim, dpi_scale);
+    let max_pos = (screen_dim - widget_dim).max(0);
+    raw.clamp(0, max_pos)
 }
 
 #[inline]
@@ -1559,6 +1587,17 @@ unsafe extern "system" fn tray_wnd_proc(
             }
         } else if msg == WM_OPEN_CONTROL_CENTER {
             unsafe { (*app_ptr).open_control_center() };
+            return 0;
+        } else if msg == WM_UPDATE_NOTIFY {
+            if wparam == 1 {
+                unsafe { PostQuitMessage(0) };
+            } else {
+                unsafe {
+                    if (*app_ptr).control_center.is_some() {
+                        (*app_ptr).repaint_control_center();
+                    }
+                }
+            }
             return 0;
         } else if msg == WM_TIMER && wparam == TIMER_POST_BOOT_REFRESH {
             unsafe {

@@ -3,6 +3,7 @@
 use crate::desktop_host::PauseReason;
 use crate::renderer::{draw_rounded_box, GpBrush, GpGraphics, RenderCache};
 use crate::skin::{Align, Color, FontWeight, SkinConfig};
+use crate::updater::{UpdateStatus, APP_VERSION};
 use crate::wallpaper::WallpaperConfig;
 use crate::win32::*;
 
@@ -41,6 +42,8 @@ pub enum CcAction {
     // System
     ToggleLogonTask,
     ToggleRegistryStartup,
+    CheckUpdates,
+    InstallUpdate,
 }
 
 #[derive(Clone)]
@@ -69,6 +72,7 @@ pub struct CcViewModel<'a> {
     pub wp_files: &'a [String],
     pub logon_task_enabled: bool,
     pub reg_startup_enabled: bool,
+    pub update_status: &'a UpdateStatus,
 }
 
 pub struct ControlCenterWindow {
@@ -799,13 +803,13 @@ fn render_system_tab(
         x,
         cur_y,
         w,
-        38.0,
+        36.0,
         s,
         "Instant Boot at Logon (Task Scheduler • No Delay)",
         vm.logon_task_enabled,
         CcAction::ToggleLogonTask,
     );
-    cur_y += 44.0;
+    cur_y += 42.0;
 
     draw_toggle_row(
         g,
@@ -814,13 +818,13 @@ fn render_system_tab(
         x,
         cur_y,
         w,
-        38.0,
+        36.0,
         s,
         "Start with Windows (Registry Run)",
         vm.reg_startup_enabled,
         CcAction::ToggleRegistryStartup,
     );
-    cur_y += 54.0;
+    cur_y += 48.0;
 
     draw_text(
         g,
@@ -836,7 +840,7 @@ fn render_system_tab(
         Color::from_rgba(148, 163, 184, 220),
         Align::Near,
     );
-    cur_y += 22.0;
+    cur_y += 20.0;
 
     let shortcuts = [
         ("Ctrl + Alt + W", "Peek widgets over all open windows"),
@@ -844,7 +848,7 @@ fn render_system_tab(
         ("Ctrl + Alt + P", "Pause or resume live wallpaper"),
         ("Ctrl + Alt + O", "Open or close this Control Center"),
     ];
-    let box_h = (shortcuts.len() as f32) * 28.0 + 14.0;
+    let box_h = (shortcuts.len() as f32) * 26.0 + 12.0;
     draw_rounded_box(
         g,
         x * s,
@@ -857,13 +861,13 @@ fn render_system_tab(
         1.0 * s,
     );
     for (i, (key, desc)) in shortcuts.iter().enumerate() {
-        let ry = cur_y + 10.0 + (i as f32) * 28.0;
+        let ry = cur_y + 8.0 + (i as f32) * 26.0;
         draw_rounded_box(
             g,
             (x + 12.0) * s,
             ry * s,
             116.0 * s,
-            21.0 * s,
+            20.0 * s,
             6.0 * s,
             Color::from_rgba(56, 189, 248, 26),
             Color::from_rgba(56, 189, 248, 70),
@@ -874,7 +878,7 @@ fn render_system_tab(
             cache,
             key,
             x + 12.0,
-            ry + 2.0,
+            ry + 1.5,
             116.0,
             17.0,
             s,
@@ -888,9 +892,9 @@ fn render_system_tab(
             cache,
             desc,
             x + 140.0,
-            ry + 2.0,
+            ry + 1.5,
             w - 152.0,
-            18.0,
+            17.0,
             s,
             9.5,
             FontWeight::Regular,
@@ -898,17 +902,27 @@ fn render_system_tab(
             Align::Near,
         );
     }
-    cur_y += box_h + 18.0;
+    cur_y += box_h + 14.0;
 
+    let card_h = 74.0;
+    let is_avail = matches!(vm.update_status, UpdateStatus::Available(_));
     draw_rounded_box(
         g,
         x * s,
         cur_y * s,
         w * s,
-        50.0 * s,
+        card_h * s,
         12.0 * s,
-        Color::from_rgba(52, 211, 153, 18),
-        Color::from_rgba(52, 211, 153, 50),
+        if is_avail {
+            Color::from_rgba(56, 189, 248, 22)
+        } else {
+            Color::from_rgba(52, 211, 153, 16)
+        },
+        if is_avail {
+            Color::from_rgba(56, 189, 248, 72)
+        } else {
+            Color::from_rgba(52, 211, 153, 46)
+        },
         1.0 * s,
     );
     let active_w = vm.skins.iter().filter(|sk| sk.enabled).count();
@@ -916,18 +930,97 @@ fn render_system_tab(
         g,
         cache,
         &format!(
-            "Boot Time: {:.1} ms   •   RAM: {:.1} MB   •   Active Widgets: {}",
-            vm.boot_ms, vm.app_mem_mb, active_w
+            "FastMeter v{APP_VERSION}   •   Boot: {:.1} ms   •   RAM: {:.1} MB   •   {active_w} Widgets",
+            vm.boot_ms, vm.app_mem_mb
         ),
         x + 14.0,
-        cur_y + 16.0,
+        cur_y + 10.0,
         w - 28.0,
         18.0,
         s,
         9.5,
         FontWeight::Bold,
-        Color::from_rgba(167, 243, 208, 245),
-        Align::Center,
+        Color::from_rgba(226, 232, 240, 245),
+        Align::Near,
+    );
+
+    let (status_line, btn_label, btn_active, btn_action) = match vm.update_status {
+        UpdateStatus::Idle => (
+            "Ready to check updates (or share FastMeter-Setup.exe)",
+            "Check Updates".to_string(),
+            false,
+            CcAction::CheckUpdates,
+        ),
+        UpdateStatus::Unconfigured => (
+            "No update URL set — share FastMeter-Setup.exe or add update.ini",
+            "Check Updates".to_string(),
+            false,
+            CcAction::CheckUpdates,
+        ),
+        UpdateStatus::Checking => (
+            "Checking for updates...",
+            "Checking...".to_string(),
+            false,
+            CcAction::CheckUpdates,
+        ),
+        UpdateStatus::UpToDate => (
+            "You are on the latest version!",
+            "Check Again".to_string(),
+            false,
+            CcAction::CheckUpdates,
+        ),
+        UpdateStatus::Available(m) => (
+            "New update available — click to install in-place",
+            format!("Install v{}", m.version),
+            true,
+            CcAction::InstallUpdate,
+        ),
+        UpdateStatus::Downloading(_) => (
+            "Downloading & verifying installer...",
+            "Downloading...".to_string(),
+            true,
+            CcAction::InstallUpdate,
+        ),
+        UpdateStatus::Installing(_) => (
+            "Launching installer upgrade...",
+            "Installing...".to_string(),
+            true,
+            CcAction::InstallUpdate,
+        ),
+        UpdateStatus::Error(err) => (
+            err.as_str(),
+            "Retry Check".to_string(),
+            false,
+            CcAction::CheckUpdates,
+        ),
+    };
+
+    draw_text(
+        g,
+        cache,
+        status_line,
+        x + 14.0,
+        cur_y + 39.0,
+        w - 154.0,
+        18.0,
+        s,
+        8.5,
+        FontWeight::Regular,
+        Color::from_rgba(167, 243, 208, 225),
+        Align::Near,
+    );
+    draw_pill_button(
+        g,
+        cache,
+        cc,
+        x + w - 134.0,
+        cur_y + 33.0,
+        122.0,
+        30.0,
+        &btn_label,
+        btn_active,
+        vm.hovered_idx,
+        btn_action,
     );
 }
 
@@ -1291,6 +1384,7 @@ mod tests {
             wp_files: &wp_files,
             logon_task_enabled: true,
             reg_startup_enabled: false,
+            update_status: &UpdateStatus::Idle,
         };
         render_control_center(&mut cc, &vm_wp, &mut cache);
         assert!(cc.hit_boxes.iter().any(|h| h.action == CcAction::Close));
@@ -1344,5 +1438,9 @@ mod tests {
             .hit_boxes
             .iter()
             .any(|h| h.action == CcAction::ToggleRegistryStartup));
+        assert!(cc
+            .hit_boxes
+            .iter()
+            .any(|h| h.action == CcAction::CheckUpdates));
     }
 }

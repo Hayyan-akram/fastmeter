@@ -10,6 +10,7 @@ mod media;
 mod metrics;
 mod renderer;
 mod skin;
+mod updater;
 mod wallpaper;
 mod win32;
 
@@ -96,6 +97,8 @@ fn main() {
     let mut probe_desktop = false;
     let mut allow_multi = false;
     let mut show_help = false;
+    let mut show_version = false;
+    let mut check_update = false;
     let mut enable_startup = false;
     let mut disable_startup = false;
     let mut enable_task = false;
@@ -115,6 +118,8 @@ fn main() {
             "--probe-desktop" => probe_desktop = true,
             "--multi" => allow_multi = true,
             "--help" | "-h" => show_help = true,
+            "--version" | "-v" => show_version = true,
+            "--check-update" => check_update = true,
             "--enable-startup" => enable_startup = true,
             "--disable-startup" => disable_startup = true,
             "--enable-logon-task" => enable_task = true,
@@ -158,8 +163,42 @@ fn main() {
                --enable-logon-task    Create an ONLOGON Scheduled Task (bypasses Explorer startup delay)\r\n\
                --disable-logon-task   Remove the ONLOGON Scheduled Task\r\n\
                --startup-status       Show current Windows startup status\r\n\
+               --check-update         Check configured UpdateUrl for a newer version\r\n\
+               --version, -v          Print FastMeter version\r\n\
                --multi                Allow multiple instances\r\n",
         );
+        return;
+    }
+
+    if show_version {
+        write_console(&format!("FastMeter v{}\r\n", updater::APP_VERSION));
+        return;
+    }
+
+    if check_update {
+        let app_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        match updater::load_update_url(&app_dir) {
+            None => write_console(&format!(
+                "FastMeter v{}: no UpdateUrl configured (set UpdateUrl= in update.ini).\r\n",
+                updater::APP_VERSION
+            )),
+            Some(url) => match updater::check_manifest_sync(&url) {
+                Ok(Some(m)) => write_console(&format!(
+                    "Update available: v{} (current v{}) -> {}\r\n",
+                    m.version,
+                    updater::APP_VERSION,
+                    m.url
+                )),
+                Ok(None) => write_console(&format!(
+                    "FastMeter v{} is up to date.\r\n",
+                    updater::APP_VERSION
+                )),
+                Err(e) => write_console(&format!("Update check failed: {e}\r\n")),
+            },
+        }
         return;
     }
 

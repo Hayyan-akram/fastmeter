@@ -70,6 +70,7 @@ pub const MOD_SHIFT: UINT = 0x0004;
 pub const WM_APP: UINT = 0x8000;
 pub const WM_TRAYICON: UINT = WM_APP + 1;
 pub const WM_OPEN_CONTROL_CENTER: UINT = WM_APP + 2;
+pub const WM_UPDATE_NOTIFY: UINT = WM_APP + 3;
 pub const VK_ESCAPE: WPARAM = 0x1B;
 
 // Hotkey modifiers & Media Virtual Keys
@@ -1322,6 +1323,100 @@ unsafe extern "system" {
     ) -> i32;
     pub fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> i32;
     pub fn RegCloseKey(hKey: HKEY) -> i32;
+}
+
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: DWORD = 4;
+pub const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
+pub const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
+pub const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+pub const INTERNET_SCHEME_HTTPS: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct URL_COMPONENTSW {
+    pub dwStructSize: DWORD,
+    pub lpszScheme: *mut u16,
+    pub dwSchemeLength: DWORD,
+    pub nScheme: i32,
+    pub lpszHostName: *mut u16,
+    pub dwHostNameLength: DWORD,
+    pub nPort: WORD,
+    pub lpszUserName: *mut u16,
+    pub dwUserNameLength: DWORD,
+    pub lpszPassword: *mut u16,
+    pub dwPasswordLength: DWORD,
+    pub lpszUrlPath: *mut u16,
+    pub dwUrlPathLength: DWORD,
+    pub lpszExtraInfo: *mut u16,
+    pub dwExtraInfoLength: DWORD,
+}
+
+#[link(name = "winhttp")]
+unsafe extern "system" {
+    pub fn WinHttpOpen(
+        pszAgentW: *const u16,
+        dwAccessType: DWORD,
+        pszProxyW: *const u16,
+        pszProxyBypassW: *const u16,
+        dwFlags: DWORD,
+    ) -> isize;
+    pub fn WinHttpConnect(
+        hSession: isize,
+        pswzServerName: *const u16,
+        nServerPort: WORD,
+        dwReserved: DWORD,
+    ) -> isize;
+    pub fn WinHttpOpenRequest(
+        hConnect: isize,
+        pwszVerb: *const u16,
+        pwszObjectName: *const u16,
+        pwszVersion: *const u16,
+        pwszReferrer: *const u16,
+        ppwszAcceptTypes: *const *const u16,
+        dwFlags: DWORD,
+    ) -> isize;
+    pub fn WinHttpSendRequest(
+        hRequest: isize,
+        lpszHeaders: *const u16,
+        dwHeadersLength: DWORD,
+        lpOptional: *mut c_void,
+        dwOptionalLength: DWORD,
+        dwTotalLength: DWORD,
+        dwContext: usize,
+    ) -> BOOL;
+    pub fn WinHttpReceiveResponse(hRequest: isize, lpReserved: *mut c_void) -> BOOL;
+    pub fn WinHttpQueryHeaders(
+        hRequest: isize,
+        dwInfoLevel: DWORD,
+        pwszName: *const u16,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut DWORD,
+        lpdwIndex: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpQueryDataAvailable(
+        hRequest: isize,
+        lpdwNumberOfBytesAvailable: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpReadData(
+        hRequest: isize,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: DWORD,
+        lpdwNumberOfBytesRead: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpCrackUrl(
+        pwszUrl: *const u16,
+        dwUrlLength: DWORD,
+        dwFlags: DWORD,
+        lpUrlComponents: *mut URL_COMPONENTSW,
+    ) -> BOOL;
+    pub fn WinHttpSetTimeouts(
+        hInternet: isize,
+        nResolveTimeout: i32,
+        nConnectTimeout: i32,
+        nSendTimeout: i32,
+        nReceiveTimeout: i32,
+    ) -> BOOL;
+    pub fn WinHttpCloseHandle(hInternet: isize) -> BOOL;
 }
 
 /// Convert a Rust `&str` to a null-terminated UTF-16 `Vec<u16>`.

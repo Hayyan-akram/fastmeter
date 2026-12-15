@@ -391,7 +391,11 @@ pub fn ensure_default_skins(skins_dir: &Path) -> std::io::Result<()> {
                         let kl = k.trim();
                         for want in ["X", "Y", "Scale", "Enabled", "ClickThrough", "Position"] {
                             if kl.eq_ignore_ascii_case(want) {
-                                preserved.push((want, v.trim().to_string()));
+                                if let Some(slot) = preserved.iter_mut().find(|(pk, _)| *pk == want) {
+                                    slot.1 = v.trim().to_string();
+                                } else {
+                                    preserved.push((want, v.trim().to_string()));
+                                }
                             }
                         }
                     }

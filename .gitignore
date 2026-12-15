@@ -5,3 +5,5 @@ target_next/
 *.key
 target_cc/
 installer/Output/
+
+target_pkg/

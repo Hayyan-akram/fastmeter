@@ -419,19 +419,20 @@ fn parse_meter(kv: &HashMap<String, String>) -> Option<MeterDef> {
 /// preserving comments, ordering, and other sections.
 pub fn update_widget_keys_in_ini(path: &Path, updates: &[(&str, String)]) -> std::io::Result<()> {
     let content = std::fs::read_to_string(path)?;
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
 
     let mut in_widget_sec = false;
-    let mut sec_end_idx = lines.len();
     let mut found_sec = false;
     let mut updated = vec![false; updates.len()];
+    let mut new_lines: Vec<String> = Vec::with_capacity(lines.len() + updates.len());
+    let mut insert_at = lines.len();
 
-    for (i, line) in lines.iter_mut().enumerate() {
+    for line in lines {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             if in_widget_sec {
-                sec_end_idx = i;
-                break;
+                insert_at = new_lines.len();
+                in_widget_sec = false;
             }
             let sec_name = trimmed[1..trimmed.len() - 1].trim();
             if sec_name.eq_ignore_ascii_case("rainmeter")
@@ -440,43 +441,49 @@ pub fn update_widget_keys_in_ini(path: &Path, updates: &[(&str, String)]) -> std
                 in_widget_sec = true;
                 found_sec = true;
             }
+            new_lines.push(line);
             continue;
         }
         if in_widget_sec {
-            let new_line = if let Some((k, _)) = trimmed.split_once('=') {
+            if let Some((k, _)) = trimmed.split_once('=') {
                 let k_trim = k.trim();
-                let mut found = None;
-                for (idx, (uk, uv)) in updates.iter().enumerate() {
+                let mut matched_idx = None;
+                for (idx, (uk, _)) in updates.iter().enumerate() {
                     if k_trim.eq_ignore_ascii_case(uk) {
-                        updated[idx] = true;
-                        found = Some(format!("{uk}={uv}"));
+                        matched_idx = Some(idx);
                         break;
                     }
                 }
-                found
-            } else {
-                None
-            };
-            if let Some(nl) = new_line {
-                *line = nl;
+                if let Some(idx) = matched_idx {
+                    if !updated[idx] {
+                        updated[idx] = true;
+                        new_lines.push(format!("{}={}", updates[idx].0, updates[idx].1));
+                    }
+                    // Drop any duplicate occurrences of updated keys cleanly.
+                    continue;
+                }
             }
         }
+        new_lines.push(line);
+    }
+
+    if in_widget_sec {
+        insert_at = new_lines.len();
     }
 
     if found_sec {
-        let mut insert_at = sec_end_idx;
-        while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+        while insert_at > 0 && new_lines[insert_at - 1].trim().is_empty() {
             insert_at -= 1;
         }
         for (idx, (uk, uv)) in updates.iter().enumerate() {
             if !updated[idx] {
-                lines.insert(insert_at, format!("{uk}={uv}"));
+                new_lines.insert(insert_at, format!("{uk}={uv}"));
                 insert_at += 1;
             }
         }
     }
 
-    let mut out = lines.join("\r\n");
+    let mut out = new_lines.join("\r\n");
     if content.ends_with('\n') || !out.is_empty() {
         out.push_str("\r\n");
     }
@@ -588,12 +595,13 @@ DynamicColor=1
         let dir = std::env::temp_dir().join("fastmeter_test_ini");
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("test.ini");
-        let original = "; header\r\n[Rainmeter]\r\nX=10\r\nY=20\r\n\r\n[MeasureCpu]\r\nMeasure=CPU\r\n";
+        let original = "; header\r\n[Rainmeter]\r\nX=10\r\nY=20\r\nX=999\r\n\r\n[MeasureCpu]\r\nMeasure=CPU\r\n";
         std::fs::write(&file, original).unwrap();
 
         update_widget_keys_in_ini(&file, &[("X", "150".into()), ("Enabled", "0".into())]).unwrap();
         let updated = std::fs::read_to_string(&file).unwrap();
         assert!(updated.contains("; header"));
+        assert_eq!(updated.matches("X=").count(), 1);
         assert!(updated.contains("X=150"));
         assert!(updated.contains("Y=20"));
         assert!(updated.contains("Enabled=0"));

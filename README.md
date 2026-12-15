@@ -1,20 +1,109 @@
-﻿# FastMeter (early test build)
+﻿# FastMeter
 
-A tiny, fast desktop widget engine for Windows, written in Rust. No installer, no background services.
+Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, written in pure Rust (`std` + Win32 / GDI+ / D3D11 / DirectComposition / WASAPI) with **zero third-party crate dependencies**.
 
-## Run it
-1. Unzip the folder anywhere (not inside Program Files).
-2. Double-click `fastmeter.exe`. Cards appear on your desktop; first run creates a `skins` folder next to it.
-3. Drag cards to move them. Right-click a card or the tray icon for options.
-4. To quit: tray icon -> Exit. To uninstall: quit, then delete the folder.
+---
 
-If Windows SmartScreen warns you, it's because this early build isn't code-signed yet: click "More info" then "Run anyway".
+## Highlights
 
-## Feedback wanted
-- Did it start instantly? How long until the cards appeared?
-- Anything look wrong on your screen size or scaling?
-- What would you actually use it for? What's missing?
-- Would you pay for extra themes? How much feels fair?
+- **Instant Cold Boot & Low Footprint**:
+  - ~512 KB release binary, ~17–18 MB working set RAM, ~40–55 ms to first painted widget frame, zero console flash.
+  - Per-Monitor V2 DPI-aware (`WS_EX_LAYERED` anti-aliased glassmorphic cards with automatic screen-bounds clamping so widgets never spawn off-screen).
+- **Built-in Desktop Widgets** (`assets/skins/`):
+  - **Clock**: Digital time, date, uptime, and FastMeter startup latency.
+  - **System**: Live CPU graph, RAM, C:\ disk usage, network speeds (`↓` / `↑`), connection type (`Wi-Fi`, `Ethernet`, `USB Tethering`), and live SSID / adapter name.
+  - **Devices**: iPhone-style circular battery rings with device icons (PC, Bluetooth headphones, phones, mice, keyboards, controllers).
+  - **Media**: Now-playing track info (`WinRT GSMTC`), rounded **album cover art**, **adaptive cover-colored transport buttons** (`Prev`, `Play/Pause`, `Next`), and a minimalist real-time **WASAPI loopback sound-wave visualizer** separated into **`BASS` · `VOICE` · `OTHERS`** (animates at ~30 FPS while playing; drops to idle 0% audio overhead when paused).
+- **Hardware-Accelerated Live Wallpapers**:
+  - Supports **Windows 11 24H2+ `RaisedDesktop`** (`Progman` child under `SHELLDLL_DefView`) as well as classic **`WorkerW`**.
+  - **4 built-in 60 FPS reactive HLSL shaders**: `Aurora.hlsl`, `Nebula.hlsl`, `Starfield.hlsl`, `CyberGrid.hlsl`.
+  - **GPU-decoded video & GIF loops** (`.mp4`, `.mkv`, `.webm`, `.mov`, `.gif`) via Windows Media Foundation (muted, gapless looping).
+  - Automatically pauses when a fullscreen/maximized app or game is active, and throttles (`24 FPS`) or pauses on battery.
+- **FastMeter Control Center (`Ctrl + Alt + O` or tray left-click)**:
+  - Allocates on demand and frees memory when closed (`Esc` or `×`) — zero impact on boot speed.
+  - **Wallpapers**: 2-column visual gallery, pause/power toggles, open `wallpapers\` folder.
+  - **Widgets**: Toggle widgets on/off, toggle click-through, lock positions, resize (`85%` / `100%` / `115%` / `130%`), reload skins.
+  - **System & Keys**: Windows boot startup toggles, shortcut cheatsheet, live boot/RAM stats, and 1-click **Check Updates / Install** (WinHTTP + SHA-256 verification).
 
-## Build from source
-Install Rust and the Visual Studio C++ Build Tools, then `cargo build --release`.
+---
+
+## Install & Use (For Friends / End Users)
+
+1. Download **`FastMeter-Setup-0.1.0.exe`** (or unzip the portable archive) from [Releases](https://github.com/fahadsy0d/fastmeter/releases).
+2. Run the installer (per-user `%LOCALAPPDATA%\Programs\FastMeter`, no admin prompt required).
+   - If Windows SmartScreen appears on unsigned early builds, click **More info → Run anyway**.
+3. Widgets appear immediately on the desktop.
+4. **Controls & Shortcuts**:
+   - **`Ctrl + Alt + O`** or **left-click the tray icon**: Open **Control Center**
+   - **`Ctrl + Alt + W`** (or **`Alt + Shift + W`**): Quick-Peek widgets above all windows
+   - **`Ctrl + Alt + H`**: Hide / Show all widgets
+   - **`Ctrl + Alt + P`**: Pause / Resume live wallpaper
+   - Drag any unlocked widget to move it (`X`/`Y` saves automatically); right-click a widget or tray icon for quick options.
+
+### Updating
+- **Inside the app**: Open **Control Center (`Ctrl + Alt + O`) → System & Keys → Check Updates** → **Install** (downloads from GitHub Releases, verifies SHA-256, closes cleanly, upgrades in place keeping custom skins/wallpapers, and relaunches).
+- **Manual**: Double-clicking any newer `FastMeter-Setup-*.exe` upgrades in place automatically without overwriting custom skins or wallpapers.
+
+---
+
+## Architecture
+
+| Module | Purpose |
+|---|---|
+| `src/main.rs` | Single-instance mutex, Per-Monitor V2 DPI setup, CLI flags, Win32 message loop |
+| `src/win32.rs` | Raw zero-crate Win32, GDI+, D3D11, DXGI, DirectComposition, MF, and WinHTTP FFI bindings |
+| `src/desktop_host.rs` | Desktop wallpaper Z-order attachment (`RaisedDesktop` / `WorkerW`) and fullscreen/battery checks |
+| `src/wallpaper.rs` | D3D11 + DirectComposition + HLSL + Media Foundation video wallpaper renderer |
+| `src/skin.rs` & `src/ini.rs` | Skin model, default `.ini` skin templates, Rainmeter-style `.ini` parser and in-place key updater |
+| `src/metrics.rs` & `src/devices.rs` | Native Win32 CPU, RAM, disk, network/Wi-Fi SSID, and Bluetooth/PC device battery telemetry |
+| `src/media.rs` | WinRT GSMTC session reader, album thumbnail decoding, and vibrant cover-palette extraction |
+| `src/audio.rs` | Lazy WASAPI loopback capture and 1024-pt FFT separated into `BASS`, `VOICE`, `OTHERS` |
+| `src/renderer.rs` | Per-pixel alpha GDI+ widget renderer (cards, graphs, dials, cover art, waveform, dynamic buttons) |
+| `src/control_center.rs` | On-demand GDI+ Control Center dashboard UI |
+| `src/updater.rs` | WinHTTP `version.json` checker, pure-Rust SHA-256 verifier, and silent installer runner |
+| `src/app.rs` | Window manager, adaptive animation timers, system tray, global hotkeys, and startup helpers |
+
+---
+
+## Build from Source
+
+Prerequisites: Windows 10/11, Rust (`rustup`), Visual Studio C++ Build Tools, and optionally [Inno Setup 6](https://jrsoftware.org/isinfo.php) for packaging `.exe` setups.
+
+```powershell
+cargo test
+cargo build --release
+```
+
+Run startup benchmark or live diagnostics:
+```powershell
+.\target\release\fastmeter.exe --bench | Out-String
+.\target\release\fastmeter.exe --probe | Out-String
+.\target\release\fastmeter.exe --probe-desktop | Out-String
+```
+
+Package a new release (`Setup.exe` + portable `.zip` + `version.json` with SHA-256):
+```powershell
+.\scripts\release.ps1 -Version 0.1.1 -Notes "Your release notes"
+```
+
+Then create release `v0.1.1` on GitHub (`https://github.com/fahadsy0d/fastmeter/releases`) and upload `FastMeter-Setup-0.1.1.exe` + `version.json` from `C:\Dev\fastmeter-share\`.
+
+---
+
+## CLI Options
+
+- `--settings`, `--ui` — Open the FastMeter Control Center window (wakes the running instance if already open)
+- `--skins <dir>` — Custom skins directory
+- `--wallpapers <dir>` — Custom wallpapers directory (`.hlsl`, `.mp4`, `.mkv`, `.webm`, `.mov`, `.gif`)
+- `--wallpaper <file>` — Activate a wallpaper file on launch
+- `--no-wallpaper` — Disable live wallpaper
+- `--bench` — Boot, render first widget frame, print per-phase latency & working set RAM, exit
+- `--probe` — Print live network, media, and device battery readings
+- `--probe-desktop` — Inspect Windows desktop host mode and wallpaper list
+- `--enable-startup` / `--disable-startup` — Manage HKCU Run Windows startup entry
+- `--enable-logon-task` / `--disable-logon-task` — Manage Task Scheduler `ONLOGON` startup task
+- `--startup-status` — Print startup configuration status
+- `--check-update` — Query `UpdateUrl` for a newer release
+- `--version`, `-v` — Print FastMeter version
+- `--multi` — Allow multiple instances
+- `--help`, `-h` — Print usage
