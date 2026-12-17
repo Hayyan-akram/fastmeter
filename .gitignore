@@ -7,3 +7,6 @@ target_cc/
 installer/Output/
 
 target_pkg/
+assets/update.ini
+stage/
+release-artifacts/

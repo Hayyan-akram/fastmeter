@@ -1,6 +1,6 @@
 //! Minimal, zero-dependency Win32 & GDI+ FFI bindings and RAII wrappers.
 
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types, dead_code, clippy::upper_case_acronyms)]
 
 use std::ffi::c_void;
 use std::ptr;
@@ -46,6 +46,7 @@ pub const SPI_SETDESKWALLPAPER: UINT = 0x0014;
 pub const SPIF_SENDCHANGE: UINT = 0x0002;
 
 // Window messages
+pub const WM_NULL: UINT = 0x0000;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_SIZE: UINT = 0x0005;
 pub const WM_CLOSE: UINT = 0x0010;
@@ -65,6 +66,7 @@ pub const WM_MBUTTONUP: UINT = 0x0208;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_SETCURSOR: UINT = 0x0020;
+pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_HOTKEY: UINT = 0x0312;
 pub const TME_LEAVE: DWORD = 0x0000_0002;
@@ -73,6 +75,7 @@ pub const WM_APP: UINT = 0x8000;
 pub const WM_TRAYICON: UINT = WM_APP + 1;
 pub const WM_OPEN_CONTROL_CENTER: UINT = WM_APP + 2;
 pub const WM_UPDATE_NOTIFY: UINT = WM_APP + 3;
+pub const WM_RELOAD_SKINS: UINT = WM_APP + 4;
 pub const VK_ESCAPE: WPARAM = 0x1B;
 pub const VK_MENU: i32 = 0x12;
 pub const SPI_GETWORKAREA: UINT = 0x0030;
@@ -97,8 +100,13 @@ pub const SWP_NOSIZE: UINT = 0x0001;
 pub const SWP_NOMOVE: UINT = 0x0002;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
+pub const SWP_FRAMECHANGED: UINT = 0x0020;
 pub const SWP_SHOWWINDOW: UINT = 0x0040;
 pub const SWP_HIDEWINDOW: UINT = 0x0080;
+pub const SWP_NOOWNERZORDER: UINT = 0x0200;
+pub const MONITOR_DEFAULTTONEAREST: DWORD = 0x0000_0002;
+pub const RDW_INVALIDATE: UINT = 0x0001;
+pub const RDW_ALLCHILDREN: UINT = 0x0080;
 
 pub const SW_SHOW: i32 = 5;
 pub const SW_SHOWNA: i32 = 8;
@@ -197,7 +205,7 @@ pub struct SIZE {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct RECT {
     pub left: i32,
     pub top: i32,
@@ -577,6 +585,9 @@ pub struct MIB_IF_ROW2 {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    pub fn GetProcAddress(hModule: HINSTANCE, lpProcName: *const i8) -> *const c_void;
+    pub fn RegisterApplicationRestart(pwzCommandLine: *const u16, dwFlags: DWORD) -> i32;
+    pub fn GetLastError() -> DWORD;
     pub fn GetCurrentProcess() -> isize;
     pub fn GetSystemTimes(
         lpIdleTime: *mut FILETIME,
@@ -749,7 +760,6 @@ unsafe extern "system" {
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
-    pub fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
     pub fn GetDpiForWindow(hwnd: HWND) -> UINT;
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> BOOL;
@@ -804,7 +814,14 @@ unsafe extern "system" {
         fWinIni: UINT,
     ) -> BOOL;
     pub fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> isize;
+    pub fn MonitorFromPoint(pt: POINT, dwFlags: DWORD) -> isize;
     pub fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut MONITORINFO) -> BOOL;
+    pub fn RedrawWindow(
+        hWnd: HWND,
+        lprcUpdate: *const RECT,
+        hrgnUpdate: isize,
+        flags: UINT,
+    ) -> BOOL;
     pub fn EnumDisplaySettingsW(
         lpszDeviceName: *const u16,
         iModeNum: DWORD,
@@ -1043,6 +1060,14 @@ unsafe extern "system" {
         lockedBitmapData: *mut GpBitmapData,
     ) -> i32;
     pub fn GdipSetClipPath(graphics: *mut c_void, path: *mut c_void, combineMode: i32) -> i32;
+    pub fn GdipSetClipRect(
+        graphics: *mut c_void,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        combineMode: i32,
+    ) -> i32;
     pub fn GdipResetClip(graphics: *mut c_void) -> i32;
 }
 
@@ -1339,8 +1364,12 @@ unsafe extern "system" {
 
 pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: DWORD = 4;
 pub const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
+pub const WINHTTP_QUERY_CONTENT_LENGTH: DWORD = 5;
 pub const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
 pub const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+pub const WINHTTP_OPTION_REDIRECT_POLICY: DWORD = 88;
+pub const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: DWORD = 1;
+pub const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
 pub const INTERNET_SCHEME_HTTPS: i32 = 2;
 
 #[repr(C)]
@@ -1420,6 +1449,12 @@ unsafe extern "system" {
         dwUrlLength: DWORD,
         dwFlags: DWORD,
         lpUrlComponents: *mut URL_COMPONENTSW,
+    ) -> BOOL;
+    pub fn WinHttpSetOption(
+        hInternet: isize,
+        dwOption: DWORD,
+        lpBuffer: *const c_void,
+        dwBufferLength: DWORD,
     ) -> BOOL;
     pub fn WinHttpSetTimeouts(
         hInternet: isize,

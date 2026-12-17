@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Check compiler warnings and clippy lints
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo clippy --all-targets --locked -- -A clippy::collapsible_if -A clippy::too_many_arguments -A clippy::vec_box -A clippy::manual_range_contains -A clippy::type_complexity -A clippy::needless_range_loop -A clippy::field_reassign_with_default -A clippy::manual_unwrap_or_default -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked

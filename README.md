@@ -4,22 +4,16 @@ Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, writ
 
 ---
 
-## Team Walkthrough Video
-
-- **Setup & Demo Recording**: [Watch FastMeter Walkthrough Video (MP4)](https://github.com/fahadsy0d/fastmeter/releases/download/v0.1.0/FastMeter-Walkthrough.mp4) *(uploaded under Release `v0.1.0` assets to keep `git clone` fast)*
-
----
-
 ## Highlights
 
-- **Instant Cold Boot & Low Footprint**:
-  - ~512 KB release binary, ~17–18 MB working set RAM, ~40–55 ms to first painted widget frame, zero console flash.
-  - Per-Monitor V2 DPI-aware (`WS_EX_LAYERED` anti-aliased glassmorphic cards with automatic screen-bounds clamping so widgets never spawn off-screen).
+- **Fast Cold Boot & Low Footprint**:
+  - Single native `.exe` using raw Win32/GDI+/D3D11 with no third-party crates; use `--bench` on your hardware to measure startup latency and working-set RAM.
+  - Per-Monitor V2 DPI-aware (`WS_EX_LAYERED` anti-aliased glassmorphic cards with per-monitor clamping and `WM_DPICHANGED` live rescaling).
 - **Built-in Desktop Widgets** (`assets/skins/`):
   - **Clock**: Digital time, date, uptime, and FastMeter startup latency.
   - **System**: Live CPU graph, RAM, C:\ disk usage, network speeds (`↓` / `↑`), connection type (`Wi-Fi`, `Ethernet`, `USB Tethering`), and live SSID / adapter name.
-  - **Devices**: iPhone-style circular battery rings with device icons (PC, Bluetooth headphones, phones, mice, keyboards, controllers).
-  - **Media**: Now-playing track info (`WinRT GSMTC`), rounded **album cover art**, **adaptive cover-colored transport buttons** (`Prev`, `Play/Pause`, `Next`), and a minimalist real-time **WASAPI loopback sound-wave visualizer** separated into **`BASS` · `VOICE` · `OTHERS`** (animates at ~30 FPS while playing; drops to idle 0% audio overhead when paused).
+  - **Devices**: iPhone-style circular battery rings with device icons (PC, Bluetooth headphones, phones, mice, keyboards, controllers) scanned on a background thread.
+  - **Media**: Now-playing track info (`WinRT GSMTC`), rounded **album cover art**, **adaptive cover-colored transport buttons** (`Prev`, `Play/Pause`, `Next`), and a minimalist real-time **WASAPI loopback sound-wave visualizer** separated into **`BASS` · `VOICE` · `OTHERS`** (reacts to active system audio regardless of media player session state).
 - **Hardware-Accelerated Live Wallpapers**:
   - Supports **Windows 11 24H2+ `RaisedDesktop`** (`Progman` child under `SHELLDLL_DefView`) as well as classic **`WorkerW`**.
   - **4 built-in 60 FPS reactive HLSL shaders**: `Aurora.hlsl`, `Nebula.hlsl`, `Starfield.hlsl`, `CyberGrid.hlsl`.
@@ -75,10 +69,11 @@ Ultra-fast, lightweight desktop widget & live wallpaper engine for Windows, writ
 
 ## Build from Source
 
-Prerequisites: Windows 10/11, Rust (`rustup`), Visual Studio C++ Build Tools, and optionally [Inno Setup 6](https://jrsoftware.org/isinfo.php) for packaging `.exe` setups.
+Prerequisites: Windows 10/11, Rust 1.85+ (`rustup`, Edition 2024 MSVC toolchain), Visual Studio C++ Build Tools, and optionally [Inno Setup 6](https://jrsoftware.org/isinfo.php) for packaging `.exe` setups.
 
 ```powershell
 cargo test
+cargo test -- --ignored   # also run GPU / audio / desktop explorer integration tests locally
 cargo build --release
 ```
 
@@ -107,8 +102,8 @@ Or build the local installer/zip package offline into `C:\Dev\fastmeter-share\`:
 - `--settings`, `--ui` — Open the FastMeter Control Center window (wakes the running instance if already open)
 - `--skins <dir>` — Custom skins directory
 - `--wallpapers <dir>` — Custom wallpapers directory (`.hlsl`, `.mp4`, `.mkv`, `.webm`, `.mov`, `.gif`)
-- `--wallpaper <file>` — Activate a wallpaper file on launch
-- `--no-wallpaper` — Disable live wallpaper
+- `--wallpaper <file>` — Activate a wallpaper file for this launch (runtime override; does not modify `wallpaper.ini`)
+- `--no-wallpaper` — Disable live wallpaper for this launch (runtime override; does not modify `wallpaper.ini`)
 - `--bench` — Boot, render first widget frame, print per-phase latency & working set RAM, exit
 - `--probe` — Print live network, media, and device battery readings
 - `--probe-desktop` — Inspect Windows desktop host mode and wallpaper list

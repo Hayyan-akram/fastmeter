@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -19,19 +20,20 @@ pub struct AudioWatcher {
     bands: Arc<Mutex<AudioBands>>,
     want_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl AudioWatcher {
     pub fn start() -> Self {
         let bands = Arc::new(Mutex::new(AudioBands::default()));
-        let want_active = Arc::new(AtomicBool::new(false));
+        let want_active = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
 
         let b_arc = Arc::clone(&bands);
         let w_arc = Arc::clone(&want_active);
         let s_arc = Arc::clone(&stop);
 
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             run_capture_loop(b_arc, w_arc, s_arc);
         });
 
@@ -39,11 +41,17 @@ impl AudioWatcher {
             bands,
             want_active,
             stop,
+            thread: Some(thread),
         }
     }
 
     pub fn set_active(&self, active: bool) {
-        self.want_active.store(active, Ordering::Relaxed);
+        let prev = self.want_active.swap(active, Ordering::AcqRel);
+        if active && !prev {
+            if let Some(ref h) = self.thread {
+                h.thread().unpark();
+            }
+        }
     }
 
     pub fn snapshot(&self) -> AudioBands {
@@ -54,6 +62,10 @@ impl AudioWatcher {
 impl Drop for AudioWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
     }
 }
 
@@ -604,11 +616,13 @@ fn run_capture_loop(
     let mut analyzer = SpectrumAnalyzer::new();
     let mut sample_rate = 48000u32;
     let mut silent_ticks = 0u32;
+    let mut endpoint_check_ticks = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
         if !want_active.load(Ordering::Relaxed) {
             silent_ticks = 0;
-            // Release WASAPI stream when paused/idle so 0% audio overhead remains.
+            endpoint_check_ticks = 0;
+            // Release WASAPI stream when widgets are hidden so 0% audio overhead remains.
             if session.is_some() {
                 if let Some(ref sess) = session {
                     type StopFn = unsafe extern "system" fn(*mut c_void) -> i32;
@@ -623,7 +637,7 @@ fn run_capture_loop(
             if let Ok(mut guard) = bands_out.lock() {
                 *guard = decayed;
             }
-            std::thread::sleep(Duration::from_millis(if decayed.active { 30 } else { 140 }));
+            std::thread::park_timeout(Duration::from_millis(if decayed.active { 30 } else { 140 }));
             continue;
         }
 
@@ -632,7 +646,7 @@ fn run_capture_loop(
             if let Some(ref s) = session {
                 sample_rate = s.sample_rate;
             } else {
-                std::thread::sleep(Duration::from_millis(400));
+                std::thread::park_timeout(Duration::from_millis(400));
                 continue;
             }
         }
@@ -709,7 +723,7 @@ fn run_capture_loop(
 
         if invalidated {
             session = None;
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::park_timeout(Duration::from_millis(120));
             continue;
         }
 
@@ -720,22 +734,29 @@ fn run_capture_loop(
         };
         if !next_bands.active {
             silent_ticks = silent_ticks.saturating_add(1);
-            if silent_ticks >= 75 {
-                silent_ticks = 0;
-                if let Some(cur_id) = unsafe { query_default_endpoint_id() } {
-                    if cur_id != sess.endpoint_id {
-                        session = None;
-                    }
-                }
-            }
         } else {
             silent_ticks = 0;
+        }
+        // Always check for default playback device switches periodically (~750ms) even during playback.
+        endpoint_check_ticks = endpoint_check_ticks.saturating_add(1);
+        if endpoint_check_ticks >= 40 {
+            endpoint_check_ticks = 0;
+            if let Some(cur_id) = unsafe { query_default_endpoint_id() } {
+                if cur_id != sess.endpoint_id {
+                    session = None;
+                }
+            }
         }
         if let Ok(mut guard) = bands_out.lock() {
             *guard = next_bands;
         }
 
-        std::thread::sleep(Duration::from_millis(18));
+        let sleep_ms = if next_bands.active || silent_ticks < 60 {
+            18
+        } else {
+            45
+        };
+        std::thread::park_timeout(Duration::from_millis(sleep_ms));
     }
 
     if let Some(sess) = session {
@@ -755,10 +776,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_waveformat_packing_and_live_loopback_open() {
+    fn test_waveformat_packing() {
         assert_eq!(std::mem::size_of::<WAVEFORMATEX>(), 18);
         assert_eq!(std::mem::size_of::<WAVEFORMATEXTENSIBLE>(), 40);
+    }
 
+    #[test]
+    #[ignore = "requires active WASAPI audio endpoint"]
+    fn test_live_loopback_open() {
         let hr = unsafe { CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) };
         let com_ok = hr == 0 || hr == 1;
         // On a system with an audio output endpoint, opening shared WASAPI loopback must succeed.

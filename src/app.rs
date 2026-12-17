@@ -5,8 +5,10 @@ use crate::control_center::{
     render_control_center, CcAction, CcTab, CcViewModel, ControlCenterWindow, CC_CLASS, CC_HEIGHT,
     CC_WIDTH,
 };
+use crate::devices::DeviceWatcher;
 use crate::grid::{
-    compute_auto_arrange, compute_snap, query_work_area, GridOverlay, SnapRect, GRID_OVERLAY_CLASS,
+    compute_auto_arrange, compute_snap, query_monitor_rects_for_point, query_work_area_for_hwnd,
+    query_work_area_for_point, GridOverlay, SnapRect, GRID_OVERLAY_CLASS,
 };
 use crate::ini::{load_skins_from_dir, update_widget_keys_in_ini};
 use crate::media::{send_media_action, MediaAction, MediaWatcher};
@@ -112,14 +114,20 @@ pub struct AppState {
     pub need_media: bool,
     pub need_audio: bool,
     pub media_watcher: Option<MediaWatcher>,
+    pub device_watcher: Option<DeviceWatcher>,
     pub audio_watcher: Option<AudioWatcher>,
     pub audio_bands: AudioBands,
+    pub wp_no_wallpaper: bool,
+    pub wp_override: Option<String>,
     pub wallpaper: Option<WallpaperManager>,
     pub control_center: Option<ControlCenterWindow>,
     pub updater: UpdateController,
     pub last_notified_update: Option<String>,
+    pub cached_logon_task: bool,
+    pub cached_reg_autostart: bool,
     pub grid_snap_px: u32,
     pub grid_overlay: Option<GridOverlay>,
+    pub hotkey_failures: Vec<&'static str>,
     pub peeking: bool,
     pub panel_visible: bool,
     pub last_shared_tick_ms: u64,
@@ -159,14 +167,20 @@ impl AppState {
             need_media: false,
             need_audio: false,
             media_watcher: None,
+            device_watcher: None,
             audio_watcher: None,
             audio_bands: AudioBands::default(),
+            wp_no_wallpaper: false,
+            wp_override: None,
             wallpaper: None,
             control_center: None,
             updater: UpdateController::new(),
             last_notified_update: None,
+            cached_logon_task: false,
+            cached_reg_autostart: false,
             grid_snap_px: 12,
             grid_overlay: None,
+            hotkey_failures: Vec::new(),
             peeking: false,
             panel_visible: true,
             last_shared_tick_ms: now_ms,
@@ -273,36 +287,30 @@ impl AppState {
         if self.tray_hwnd != 0 {
             unsafe {
                 SetWindowLongPtrW(self.tray_hwnd, GWLP_USERDATA, self as *mut AppState as isize);
-                RegisterHotKey(
-                    self.tray_hwnd,
-                    HOTKEY_PEEK,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    0x57, // 'W'
-                );
-                RegisterHotKey(
-                    self.tray_hwnd,
+            }
+            const HOTKEYS: &[(i32, UINT, UINT, &str)] = &[
+                (HOTKEY_PEEK, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x57, "Ctrl+Alt+W (Peek)"),
+                (
                     HOTKEY_TOGGLE_HIDE,
                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    0x48, // 'H'
-                );
-                RegisterHotKey(
-                    self.tray_hwnd,
-                    HOTKEY_PEEK_ALT,
-                    MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                    0x57, // 'W'
-                );
-                RegisterHotKey(
-                    self.tray_hwnd,
-                    HOTKEY_WP_PAUSE,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    0x50, // 'P'
-                );
-                RegisterHotKey(
-                    self.tray_hwnd,
+                    0x48,
+                    "Ctrl+Alt+H (Hide)",
+                ),
+                (HOTKEY_PEEK_ALT, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x57, "Alt+Shift+W (Peek)"),
+                (HOTKEY_WP_PAUSE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x50, "Ctrl+Alt+P (Pause)"),
+                (
                     HOTKEY_CONTROL_CENTER,
                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    0x4F, // 'O'
-                );
+                    0x4F,
+                    "Ctrl+Alt+O (Control Center)",
+                ),
+            ];
+            self.hotkey_failures.clear();
+            for &(id, mods, vk, label) in HOTKEYS {
+                let ok = unsafe { RegisterHotKey(self.tray_hwnd, id, mods, vk) };
+                if ok == 0 {
+                    self.hotkey_failures.push(label);
+                }
             }
         }
     }
@@ -394,16 +402,20 @@ impl AppState {
         unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
     }
 
+    fn widget_index_by_hwnd(&self, hwnd: HWND) -> Option<usize> {
+        self.widgets.iter().position(|w| w.hwnd == hwnd)
+    }
+
     pub fn reload_skins(&mut self, is_initial_boot: bool) {
-        // Destroy existing widgets and free their WidgetLink allocations
+        if self.widgets.iter().any(|w| w.dragging) {
+            unsafe { ReleaseCapture() };
+        }
+        self.grid_overlay = None;
         for w in self.widgets.drain(..) {
             if w.hwnd != 0 {
                 unsafe {
                     KillTimer(w.hwnd, TIMER_WIDGET_UPDATE);
-                    let link_ptr = SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, 0) as *mut WidgetLink;
-                    if !link_ptr.is_null() {
-                        drop(Box::from_raw(link_ptr));
-                    }
+                    SetWindowLongPtrW(w.hwnd, GWLP_USERDATA, 0);
                     DestroyWindow(w.hwnd);
                 }
             }
@@ -457,6 +469,15 @@ impl AppState {
         if !is_initial_boot {
             if self.need_media && self.media_watcher.is_none() {
                 self.media_watcher = Some(MediaWatcher::start());
+            } else if !self.need_media {
+                self.media_watcher = None;
+                self.sampler.media = crate::media::MediaState::default();
+            }
+            if self.need_devices && self.device_watcher.is_none() {
+                self.device_watcher = Some(DeviceWatcher::start());
+            } else if !self.need_devices {
+                self.device_watcher = None;
+                self.sampler.devices.clear();
             }
             if self.need_audio && self.audio_watcher.is_none() {
                 self.audio_watcher = Some(AudioWatcher::start());
@@ -467,8 +488,7 @@ impl AppState {
         }
         let t1 = qpc_now();
 
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+        let (primary_mon, _) = query_monitor_rects_for_point(POINT { x: 0, y: 0 });
         let desktop_owner = crate::desktop_host::find_desktop_owner();
 
         // Create HWNDs for enabled skins
@@ -496,6 +516,17 @@ impl AppState {
                 0
             };
 
+            let guess_x = if skin.x < 0 {
+                primary_mon.right + skin.x
+            } else {
+                primary_mon.left + skin.x
+            };
+            let guess_y = if skin.y < 0 {
+                primary_mon.bottom + skin.y
+            } else {
+                primary_mon.top + skin.y
+            };
+
             let title = to_wide(&format!("FastMeter - {}", skin.name));
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -503,8 +534,8 @@ impl AppState {
                     self.widget_class_wide.as_ptr(),
                     title.as_ptr(),
                     WS_POPUP,
-                    0,
-                    0,
+                    guess_x,
+                    guess_y,
                     skin.width,
                     skin.height,
                     owner_hwnd,
@@ -528,15 +559,31 @@ impl AppState {
                 continue;
             };
 
-            let sx = resolve_clamped_coord(skin.x, screen_w, phys_w, dpi_scale);
-            let sy = resolve_clamped_coord(skin.y, screen_h, phys_h, dpi_scale);
+            let (mon_rc, _) = query_monitor_rects_for_point(POINT {
+                x: guess_x,
+                y: guess_y,
+            });
+            let sx = resolve_clamped_coord_in_rect(
+                skin.x,
+                mon_rc.left,
+                mon_rc.right,
+                phys_w,
+                dpi_scale,
+            );
+            let sy = resolve_clamped_coord_in_rect(
+                skin.y,
+                mon_rc.top,
+                mon_rc.bottom,
+                phys_h,
+                dpi_scale,
+            );
             let has_audio_bands = skin
                 .meters
                 .iter()
                 .any(|m| matches!(m.kind, MeterKind::AudioBands { .. }));
             let initial_timer = skin.update_ms;
 
-            let mut widget = Box::new(WidgetInstance {
+            let widget = Box::new(WidgetInstance {
                 skin,
                 hwnd,
                 surface,
@@ -554,12 +601,8 @@ impl AppState {
                 active_timer_ms: initial_timer,
             });
 
-            let link = Box::new(WidgetLink {
-                app: self as *mut AppState,
-                widget: &mut *widget as *mut WidgetInstance,
-            });
             unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(link) as isize);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *mut AppState as isize);
             }
 
             let insert_after = match widget.skin.position {
@@ -641,27 +684,34 @@ impl AppState {
     }
 
     pub fn post_boot_init(&mut self) {
+        self.refresh_startup_cache();
         if self.need_net {
             self.sampler.ensure_net_baseline();
         }
-        if self.need_devices {
-            self.sampler.refresh_devices_if_due();
+        if self.need_devices && self.device_watcher.is_none() {
+            let dw = DeviceWatcher::start();
+            dw.nudge();
+            self.device_watcher = Some(dw);
         }
         if self.need_media && self.media_watcher.is_none() {
             self.media_watcher = Some(MediaWatcher::start());
         }
         if self.need_audio && self.audio_watcher.is_none() {
-            self.audio_watcher = Some(AudioWatcher::start());
+            let aw = AudioWatcher::start();
+            aw.set_active(self.panel_visible);
+            self.audio_watcher = Some(aw);
         }
         if self.wallpaper.is_none() {
-            self.wallpaper = Some(WallpaperManager::start(
+            self.wallpaper = Some(WallpaperManager::start_with_override(
                 self.wallpapers_dir.clone(),
                 self.hinstance,
+                self.wp_no_wallpaper,
+                self.wp_override.clone(),
             ));
             self.wallpaper_files = list_wallpapers(&self.wallpapers_dir);
         }
         if self.tray_hwnd != 0 && (self.need_net || self.need_devices || self.need_media) {
-            unsafe { SetTimer(self.tray_hwnd, TIMER_POST_BOOT_REFRESH, 120, ptr::null()) };
+            unsafe { SetTimer(self.tray_hwnd, TIMER_POST_BOOT_REFRESH, 180, ptr::null()) };
         }
         // Delay first silent auto-update check 5.5s after boot so cold boot stays instant.
         if self.tray_hwnd != 0 {
@@ -672,13 +722,25 @@ impl AppState {
         }
     }
 
+    fn exe_dir(&self) -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| {
+                self.skins_dir
+                    .parent()
+                    .unwrap_or(&self.skins_dir)
+                    .to_path_buf()
+            })
+    }
+
+    fn refresh_startup_cache(&mut self) {
+        self.cached_logon_task = is_logon_task_enabled();
+        self.cached_reg_autostart = is_autostart_enabled();
+    }
+
     fn trigger_background_update_check(&self) {
-        let app_dir = self
-            .skins_dir
-            .parent()
-            .unwrap_or(&self.skins_dir)
-            .to_path_buf();
-        self.updater.check_async(app_dir, self.tray_hwnd);
+        self.updater.check_async(self.exe_dir(), self.tray_hwnd);
     }
 
     fn show_update_toast(&mut self, version: &str) {
@@ -718,11 +780,15 @@ impl AppState {
     }
 
     pub fn refresh_all_widgets_now(&mut self) {
+        self.sampler.tick_shared(self.need_cpu, self.need_net);
+        if let Some(ref dw) = self.device_watcher {
+            self.sampler.devices = dw.snapshot();
+        }
         if let Some(ref watcher) = self.media_watcher {
             self.sampler.media = watcher.snapshot();
         }
         if let Some(ref aw) = self.audio_watcher {
-            aw.set_active(self.sampler.media.is_playing);
+            aw.set_active(self.panel_visible && self.need_audio);
             self.audio_bands = aw.snapshot();
         }
         let mut snap = SnapshotContext::capture();
@@ -760,27 +826,38 @@ impl AppState {
         }
     }
 
-    pub fn repaint_single_widget(&mut self, widget_ptr: *mut WidgetInstance) {
-        let w = unsafe { &mut *widget_ptr };
+    pub fn repaint_single_widget(&mut self, widget_idx: usize) {
+        let Self {
+            widgets,
+            sampler,
+            audio_bands,
+            render_cache,
+            ..
+        } = self;
+        let Some(w) = widgets.get_mut(widget_idx) else {
+            return;
+        };
         render_skin(
             &mut w.surface,
             &w.skin,
             &w.samples,
-            &self.sampler.devices,
-            &self.sampler.media,
-            &self.audio_bands,
+            &sampler.devices,
+            &sampler.media,
+            audio_bands,
             w.hovered_meter,
             w.render_scale,
-            &mut self.render_cache,
+            render_cache,
         );
         w.surface.present(w.hwnd, w.screen_x, w.screen_y);
     }
 
-    pub fn tick_widget(&mut self, widget_ptr: *mut WidgetInstance) {
+    pub fn tick_widget(&mut self, widget_idx: usize) {
         let now_ms = unsafe { GetTickCount64() };
         if now_ms.saturating_sub(self.last_shared_tick_ms) >= 200 {
-            self.sampler
-                .tick_shared(self.need_cpu, self.need_net, self.need_devices);
+            self.sampler.tick_shared(self.need_cpu, self.need_net);
+            if let Some(ref dw) = self.device_watcher {
+                self.sampler.devices = dw.snapshot();
+            }
             if let Some(ref watcher) = self.media_watcher {
                 self.sampler.media = watcher.snapshot();
             }
@@ -800,13 +877,24 @@ impl AppState {
             }
             self.last_shared_tick_ms = now_ms;
         }
-        let w = unsafe { &mut *widget_ptr };
+        let panel_vis = self.panel_visible;
+        let Self {
+            widgets,
+            sampler,
+            audio_watcher,
+            audio_bands,
+            render_cache,
+            ..
+        } = self;
+        let Some(w) = widgets.get_mut(widget_idx) else {
+            return;
+        };
         if w.has_audio_bands {
-            if let Some(ref aw) = self.audio_watcher {
-                aw.set_active(self.sampler.media.is_playing);
-                self.audio_bands = aw.snapshot();
+            if let Some(aw) = audio_watcher.as_ref() {
+                aw.set_active(panel_vis);
+                *audio_bands = aw.snapshot();
             }
-            let want_ms = if self.sampler.media.is_playing || self.audio_bands.active {
+            let want_ms = if audio_bands.active || sampler.media.is_playing {
                 33
             } else {
                 w.skin.update_ms
@@ -819,7 +907,7 @@ impl AppState {
         let mut snap = SnapshotContext::capture();
         evaluate_measures(
             &w.skin.measures,
-            &self.sampler,
+            sampler,
             &mut snap,
             &mut w.samples,
             w.max_history,
@@ -828,12 +916,12 @@ impl AppState {
             &mut w.surface,
             &w.skin,
             &w.samples,
-            &self.sampler.devices,
-            &self.sampler.media,
-            &self.audio_bands,
+            &sampler.devices,
+            &sampler.media,
+            audio_bands,
             w.hovered_meter,
             w.render_scale,
-            &mut self.render_cache,
+            render_cache,
         );
         w.surface.present(w.hwnd, w.screen_x, w.screen_y);
     }
@@ -864,7 +952,7 @@ impl AppState {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                     );
                 }
                 SetWindowPos(
@@ -874,7 +962,7 @@ impl AppState {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
                 );
             }
         }
@@ -888,27 +976,57 @@ impl AppState {
         for w in &self.widgets {
             unsafe {
                 ShowWindow(w.hwnd, if self.panel_visible { SW_SHOWNA } else { SW_HIDE });
+                if self.panel_visible {
+                    let insert_after = match w.skin.position {
+                        PositionMode::Topmost => HWND_TOPMOST,
+                        PositionMode::Normal => HWND_TOP,
+                        PositionMode::Desktop => HWND_BOTTOM,
+                    };
+                    SetWindowPos(
+                        w.hwnd,
+                        insert_after,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
             }
         }
     }
 
-    pub fn execute_button_action(&mut self, action: ButtonAction) {
+    /// Returns true if the caller may still repaint the originating widget.
+    pub fn execute_button_action(&mut self, action: ButtonAction) -> bool {
         match action {
             ButtonAction::Prev => {
                 send_media_action(MediaAction::Prev);
                 self.nudge_media();
+                true
             }
             ButtonAction::PlayPause => {
                 send_media_action(MediaAction::PlayPause);
                 self.sampler.media.is_playing = !self.sampler.media.is_playing;
                 self.nudge_media();
+                true
             }
             ButtonAction::Next => {
                 send_media_action(MediaAction::Next);
                 self.nudge_media();
+                true
             }
-            ButtonAction::Peek => self.toggle_peek(),
-            ButtonAction::Reload => self.reload_skins(false),
+            ButtonAction::Peek => {
+                self.toggle_peek();
+                true
+            }
+            ButtonAction::Reload => {
+                if self.tray_hwnd != 0 {
+                    unsafe { PostMessageW(self.tray_hwnd, WM_RELOAD_SKINS, 0, 0) };
+                } else {
+                    self.reload_skins(false);
+                }
+                false
+            }
         }
     }
 
@@ -922,6 +1040,7 @@ impl AppState {
     }
 
     pub fn show_tray_menu(&mut self) {
+        self.refresh_startup_cache();
         let mut pt = POINT::default();
         unsafe { GetCursorPos(&mut pt) };
         let menu = unsafe { CreatePopupMenu() };
@@ -1046,13 +1165,13 @@ impl AppState {
 
         append_menu_item(
             menu,
-            MF_STRING | if is_autostart_enabled() { MF_CHECKED } else { 0 },
+            MF_STRING | if self.cached_reg_autostart { MF_CHECKED } else { 0 },
             CMD_AUTOSTART,
             "Start with Windows (Registry)",
         );
         append_menu_item(
             menu,
-            MF_STRING | if is_logon_task_enabled() { MF_CHECKED } else { 0 },
+            MF_STRING | if self.cached_logon_task { MF_CHECKED } else { 0 },
             CMD_LOGON_TASK,
             "Instant Boot at Logon (Task Scheduler)",
         );
@@ -1084,23 +1203,26 @@ impl AppState {
                 ptr::null(),
             )
         } as usize;
-        unsafe { DestroyMenu(menu) };
+        unsafe {
+            PostMessageW(self.tray_hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+        }
 
         self.handle_menu_command(cmd, None);
     }
 
-    pub fn show_widget_menu(&mut self, widget_ptr: *mut WidgetInstance) {
+    pub fn show_widget_menu(&mut self, widget_idx: usize) {
+        let Some((skin_name, click_through, scale, hwnd)) = self.widgets.get(widget_idx).map(|w| {
+            (w.skin.name.clone(), w.skin.click_through, w.skin.scale, w.hwnd)
+        }) else {
+            return;
+        };
         let mut pt = POINT::default();
         unsafe { GetCursorPos(&mut pt) };
         let menu = unsafe { CreatePopupMenu() };
         if menu == 0 {
             return;
         }
-
-        let (skin_name, click_through, scale) = unsafe {
-            let w = &*widget_ptr;
-            (w.skin.name.clone(), w.skin.click_through, w.skin.scale)
-        };
 
         if let UpdateStatus::Available(m) = self.updater.snapshot() {
             append_menu_item(
@@ -1194,7 +1316,6 @@ impl AppState {
         append_menu_item(menu, MF_STRING, CMD_OPEN_SKINS, "Open Skins Folder");
         append_menu_item(menu, MF_STRING, CMD_EXIT, "Exit FastMeter");
 
-        let hwnd = unsafe { (*widget_ptr).hwnd };
         unsafe { SetForegroundWindow(hwnd) };
         let cmd = unsafe {
             TrackPopupMenu(
@@ -1207,12 +1328,23 @@ impl AppState {
                 ptr::null(),
             )
         } as usize;
-        unsafe { DestroyMenu(menu) };
+        unsafe {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+        }
 
-        self.handle_menu_command(cmd, Some(widget_ptr));
+        self.handle_menu_command(cmd, Some(widget_idx));
     }
 
-    fn handle_menu_command(&mut self, cmd: usize, widget_ptr: Option<*mut WidgetInstance>) {
+    fn queue_or_reload_skins(&mut self) {
+        if self.tray_hwnd != 0 {
+            unsafe { PostMessageW(self.tray_hwnd, WM_RELOAD_SKINS, 0, 0) };
+        } else {
+            self.reload_skins(false);
+        }
+    }
+
+    fn handle_menu_command(&mut self, cmd: usize, widget_idx: Option<usize>) {
         match cmd {
             0 => return,
             CMD_INSTALL_UPDATE => {
@@ -1230,24 +1362,30 @@ impl AppState {
             }
             CMD_PEEK => self.toggle_peek(),
             CMD_TOGGLE_HIDE => self.toggle_panel_visibility(),
-            CMD_RELOAD => self.reload_skins(false),
+            CMD_RELOAD => self.queue_or_reload_skins(),
             CMD_LOCK_ALL => self.global_locked = !self.global_locked,
             CMD_GRID_TOGGLE => self.cycle_grid_snap(),
             CMD_AUTO_ALIGN => self.auto_align_widgets(),
             CMD_OPEN_SKINS => open_folder_in_explorer(&self.skins_dir),
-            CMD_AUTOSTART => toggle_autostart(),
-            CMD_LOGON_TASK => toggle_logon_task(),
+            CMD_AUTOSTART => {
+                toggle_autostart();
+                self.cached_reg_autostart = is_autostart_enabled();
+            }
+            CMD_LOGON_TASK => {
+                toggle_logon_task();
+                self.cached_logon_task = is_logon_task_enabled();
+            }
             CMD_SCALE_85 | CMD_SCALE_100 | CMD_SCALE_115 | CMD_SCALE_130 => {
-                if let Some(wp) = widget_ptr {
+                if let Some(w) = widget_idx.and_then(|i| self.widgets.get(i)) {
                     let new_scale = match cmd {
                         CMD_SCALE_85 => "0.85",
                         CMD_SCALE_115 => "1.15",
                         CMD_SCALE_130 => "1.30",
                         _ => "1.0",
                     };
-                    let path = unsafe { (*wp).skin.path.clone() };
+                    let path = w.skin.path.clone();
                     let _ = update_widget_keys_in_ini(&path, &[("Scale", new_scale.to_string())]);
-                    self.reload_skins(false);
+                    self.queue_or_reload_skins();
                 }
             }
             CMD_WP_TOGGLE => {
@@ -1287,8 +1425,7 @@ impl AppState {
             }
             CMD_EXIT => unsafe { PostQuitMessage(0) },
             CMD_WIDGET_CLICKTHROUGH => {
-                if let Some(wp) = widget_ptr {
-                    let w = unsafe { &mut *wp };
+                if let Some(w) = widget_idx.and_then(|i| self.widgets.get_mut(i)) {
                     w.skin.click_through = !w.skin.click_through;
                     let _ = update_widget_keys_in_ini(
                         &w.skin.path,
@@ -1300,14 +1437,29 @@ impl AppState {
                     } else {
                         ex & !WS_EX_TRANSPARENT
                     };
-                    unsafe { SetWindowLongPtrW(w.hwnd, GWL_EXSTYLE, new_ex as isize) };
+                    unsafe {
+                        SetWindowLongPtrW(w.hwnd, GWL_EXSTYLE, new_ex as isize);
+                        SetWindowPos(
+                            w.hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_FRAMECHANGED,
+                        );
+                    }
                 }
             }
             CMD_WIDGET_HIDE => {
-                if let Some(wp) = widget_ptr {
-                    let path = unsafe { (*wp).skin.path.clone() };
+                if let Some(w) = widget_idx.and_then(|i| self.widgets.get(i)) {
+                    let path = w.skin.path.clone();
                     let _ = update_widget_keys_in_ini(&path, &[("Enabled", "0".to_string())]);
-                    self.reload_skins(false);
+                    self.queue_or_reload_skins();
                 }
             }
             c if c >= CMD_SKIN_BASE && c < CMD_SKIN_BASE + self.all_skins.len() => {
@@ -1315,7 +1467,7 @@ impl AppState {
                 let skin = &self.all_skins[idx];
                 let new_val = if skin.enabled { "0" } else { "1" };
                 let _ = update_widget_keys_in_ini(&skin.path, &[("Enabled", new_val.to_string())]);
-                self.reload_skins(false);
+                self.queue_or_reload_skins();
             }
             _ => {}
         }
@@ -1333,6 +1485,7 @@ impl AppState {
     }
 
     pub fn open_control_center(&mut self) {
+        self.refresh_startup_cache();
         self.wallpaper_files = list_wallpapers(&self.wallpapers_dir);
         if let Some(ref cc) = self.control_center {
             let hwnd = cc.hwnd;
@@ -1354,6 +1507,12 @@ impl AppState {
             return;
         }
 
+        let mut cursor_pt = POINT::default();
+        unsafe { GetCursorPos(&mut cursor_pt) };
+        let work_rc = query_work_area_for_point(cursor_pt);
+        let init_x = work_rc.left + ((work_rc.right - work_rc.left) - CC_WIDTH) / 2;
+        let init_y = work_rc.top + ((work_rc.bottom - work_rc.top) - CC_HEIGHT) / 2;
+
         let title = to_wide("FastMeter Control Center");
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1361,8 +1520,8 @@ impl AppState {
                 self.cc_class_wide.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
-                0,
-                0,
+                init_x,
+                init_y,
                 CC_WIDTH,
                 CC_HEIGHT,
                 0,
@@ -1385,10 +1544,8 @@ impl AppState {
             return;
         };
 
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let sx = ((screen_w - phys_w) / 2).max(0);
-        let sy = ((screen_h - phys_h) / 2).max(0);
+        let sx = work_rc.left + ((work_rc.right - work_rc.left) - phys_w).max(0) / 2;
+        let sy = work_rc.top + ((work_rc.bottom - work_rc.top) - phys_h).max(0) / 2;
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *mut AppState as isize);
@@ -1408,6 +1565,7 @@ impl AppState {
             dragging: false,
             drag_offset: POINT::default(),
             tracking_leave: false,
+            clip_y: None,
         });
 
         self.repaint_control_center();
@@ -1433,8 +1591,6 @@ impl AppState {
             return;
         }
         let app_mem_mb = SnapshotContext::capture().get_app_mem_mb();
-        let logon_task_enabled = is_logon_task_enabled();
-        let reg_startup_enabled = is_autostart_enabled();
         let update_status = self.updater.snapshot();
 
         let Some(ref mut cc) = self.control_center else {
@@ -1447,6 +1603,7 @@ impl AppState {
             .as_ref()
             .map(|w| w.current_pause_reason())
             .unwrap_or(crate::desktop_host::PauseReason::None);
+        let wp_error = self.wallpaper.as_ref().and_then(|w| w.last_error());
 
         let vm = CcViewModel {
             tab: cc.tab,
@@ -1462,9 +1619,11 @@ impl AppState {
             wp_cfg,
             wp_user_paused,
             wp_pause_reason,
+            wp_error: wp_error.as_deref(),
             wp_files: &self.wallpaper_files,
-            logon_task_enabled,
-            reg_startup_enabled,
+            logon_task_enabled: self.cached_logon_task,
+            reg_startup_enabled: self.cached_reg_autostart,
+            hotkey_failures: &self.hotkey_failures,
             update_status: &update_status,
         };
         render_control_center(cc, &vm, &mut self.render_cache);
@@ -1560,15 +1719,16 @@ impl AppState {
                     self.reload_skins(false);
                 }
             }
-            CcAction::ToggleLogonTask => toggle_logon_task(),
-            CcAction::ToggleRegistryStartup => toggle_autostart(),
+            CcAction::ToggleLogonTask => {
+                toggle_logon_task();
+                self.cached_logon_task = is_logon_task_enabled();
+            }
+            CcAction::ToggleRegistryStartup => {
+                toggle_autostart();
+                self.cached_reg_autostart = is_autostart_enabled();
+            }
             CcAction::CheckUpdates => {
-                let app_dir = self
-                    .skins_dir
-                    .parent()
-                    .unwrap_or(&self.skins_dir)
-                    .to_path_buf();
-                self.updater.check_async(app_dir, self.tray_hwnd);
+                self.updater.check_async(self.exe_dir(), self.tray_hwnd);
             }
             CcAction::InstallUpdate => {
                 if let UpdateStatus::Available(m) = self.updater.snapshot() {
@@ -1591,60 +1751,90 @@ impl AppState {
         if self.widgets.is_empty() {
             return;
         }
-        let work = query_work_area();
-        let dpi_scale = self.widgets[0].dpi_scale;
-        let sizes: Vec<(i32, i32)> = self
-            .widgets
-            .iter()
-            .map(|w| (w.surface.width, w.surface.height))
-            .collect();
-        let positions = compute_auto_arrange(&sizes, work, dpi_scale);
-        for (w, (nx, ny)) in self.widgets.iter_mut().zip(positions) {
-            w.screen_x = nx;
-            w.screen_y = ny;
-            unsafe {
-                SetWindowPos(
-                    w.hwnd,
-                    0,
-                    nx,
-                    ny,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        // Group widgets by monitor handle so multi-monitor layouts stay on their respective display.
+        let mut by_mon: Vec<(isize, RECT, f32, Vec<usize>)> = Vec::new();
+        for (idx, w) in self.widgets.iter().enumerate() {
+            let mon = unsafe { MonitorFromWindow(w.hwnd, MONITOR_DEFAULTTONEAREST) };
+            let work = query_work_area_for_hwnd(w.hwnd);
+            if let Some(group) = by_mon.iter_mut().find(|g| g.0 == mon) {
+                group.3.push(idx);
+            } else {
+                by_mon.push((mon, work, w.dpi_scale, vec![idx]));
+            }
+        }
+        for (_, work, dpi_scale, indices) in by_mon {
+            let sizes: Vec<(i32, i32)> = indices
+                .iter()
+                .map(|&i| (self.widgets[i].surface.width, self.widgets[i].surface.height))
+                .collect();
+            let positions = compute_auto_arrange(&sizes, work, dpi_scale);
+            for (&i, (nx, ny)) in indices.iter().zip(positions) {
+                let w = &mut self.widgets[i];
+                w.screen_x = nx;
+                w.screen_y = ny;
+                unsafe {
+                    SetWindowPos(
+                        w.hwnd,
+                        0,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let lx = to_logical_coord(nx, w.dpi_scale);
+                let ly = to_logical_coord(ny, w.dpi_scale);
+                w.skin.x = lx;
+                w.skin.y = ly;
+                let _ = update_widget_keys_in_ini(
+                    &w.skin.path,
+                    &[("X", lx.to_string()), ("Y", ly.to_string())],
                 );
             }
-            let lx = to_logical_coord(nx, w.dpi_scale);
-            let ly = to_logical_coord(ny, w.dpi_scale);
-            w.skin.x = lx;
-            w.skin.y = ly;
-            let _ = update_widget_keys_in_ini(
-                &w.skin.path,
-                &[("X", lx.to_string()), ("Y", ly.to_string())],
-            );
         }
     }
-}
-
-struct WidgetLink {
-    app: *mut AppState,
-    widget: *mut WidgetInstance,
-}
-
-#[inline]
-fn resolve_coord(val: i32, screen_dim: i32, dpi_scale: f32) -> i32 {
-    let scaled = ((val as f32) * dpi_scale).round() as i32;
-    if val < 0 {
-        screen_dim + scaled
-    } else {
-        scaled
+    fn finish_widget_drag(&mut self, widget_idx: usize, release_capture: bool) {
+        self.grid_overlay = None;
+        let Some(w) = self.widgets.get_mut(widget_idx) else {
+            return;
+        };
+        if !w.dragging {
+            return;
+        }
+        w.dragging = false;
+        if release_capture {
+            unsafe { ReleaseCapture() };
+        }
+        let lx = to_logical_coord(w.screen_x, w.dpi_scale);
+        let ly = to_logical_coord(w.screen_y, w.dpi_scale);
+        w.skin.x = lx;
+        w.skin.y = ly;
+        let _ = update_widget_keys_in_ini(
+            &w.skin.path,
+            &[("X", lx.to_string()), ("Y", ly.to_string())],
+        );
     }
 }
 
 #[inline]
-fn resolve_clamped_coord(val: i32, screen_dim: i32, widget_dim: i32, dpi_scale: f32) -> i32 {
-    let raw = resolve_coord(val, screen_dim, dpi_scale);
-    let max_pos = (screen_dim - widget_dim).max(0);
-    raw.clamp(0, max_pos)
+fn resolve_clamped_coord_in_rect(
+    val: i32,
+    range_start: i32,
+    range_end: i32,
+    widget_dim: i32,
+    dpi_scale: f32,
+) -> i32 {
+    let scaled = ((val as f32) * dpi_scale).round() as i32;
+    let raw = if val < 0 {
+        range_end + scaled
+    } else if val >= range_start {
+        scaled
+    } else {
+        range_start + scaled
+    };
+    let max_pos = (range_end - widget_dim).max(range_start);
+    raw.clamp(range_start, max_pos)
 }
 
 #[inline]
@@ -1805,6 +1995,9 @@ unsafe extern "system" fn tray_wnd_proc(
         } else if msg == WM_OPEN_CONTROL_CENTER {
             unsafe { (*app_ptr).open_control_center() };
             return 0;
+        } else if msg == WM_RELOAD_SKINS {
+            unsafe { (*app_ptr).reload_skins(false) };
+            return 0;
         } else if msg == WM_UPDATE_NOTIFY {
             if wparam == 1 {
                 unsafe { PostQuitMessage(0) };
@@ -1893,20 +2086,27 @@ unsafe extern "system" fn widget_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let link_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WidgetLink;
-    if link_ptr.is_null() {
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
+    if app_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    if msg == WM_DESTROY {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        return 0;
+    }
 
-    let (app_ptr, widget_ptr) = unsafe { ((*link_ptr).app, (*link_ptr).widget) };
+    let app = unsafe { &mut *app_ptr };
+    let Some(widget_idx) = app.widget_index_by_hwnd(hwnd) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
     match msg {
         WM_TIMER if wparam == TIMER_WIDGET_UPDATE => {
-            unsafe { (*app_ptr).tick_widget(widget_ptr) };
+            app.tick_widget(widget_idx);
             0
         }
         WM_SYSCOMMAND => {
-            let w = unsafe { &*widget_ptr };
-            if w.skin.position == PositionMode::Desktop
+            if app.widgets[widget_idx].skin.position == PositionMode::Desktop
                 && (wparam & 0xFFF0) == SC_MINIMIZE
             {
                 return 0;
@@ -1914,9 +2114,7 @@ unsafe extern "system" fn widget_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_WINDOWPOSCHANGING => {
-            let app = unsafe { &*app_ptr };
-            let w = unsafe { &*widget_ptr };
-            if !app.peeking && w.skin.position == PositionMode::Desktop {
+            if !app.peeking && app.widgets[widget_idx].skin.position == PositionMode::Desktop {
                 let wp = lparam as *mut WINDOWPOS;
                 if !wp.is_null() && unsafe { ((*wp).flags & SWP_NOZORDER) == 0 } {
                     unsafe {
@@ -1927,7 +2125,7 @@ unsafe extern "system" fn widget_wnd_proc(
             0
         }
         WM_SETCURSOR => {
-            let w = unsafe { &*widget_ptr };
+            let w = &app.widgets[widget_idx];
             let mut pt = POINT::default();
             unsafe { GetCursorPos(&mut pt) };
             let cx = pt.x - w.screen_x;
@@ -1944,42 +2142,42 @@ unsafe extern "system" fn widget_wnd_proc(
             1
         }
         WM_LBUTTONDOWN => {
-            let app = unsafe { &mut *app_ptr };
-            let w = unsafe { &mut *widget_ptr };
             let cx = (lparam & 0xFFFF) as i16 as i32;
             let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            if let Some((_, action)) = hit_test_button(w, cx, cy) {
-                app.execute_button_action(action);
-                app.repaint_single_widget(widget_ptr);
+            if let Some((_, action)) = hit_test_button(&app.widgets[widget_idx], cx, cy) {
+                if app.execute_button_action(action) {
+                    app.repaint_single_widget(widget_idx);
+                }
                 return 0;
             }
-            if w.skin.draggable && !app.global_locked {
+            let can_drag = app.widgets[widget_idx].skin.draggable && !app.global_locked;
+            if can_drag {
                 let mut pt = POINT::default();
                 unsafe {
                     GetCursorPos(&mut pt);
                     SetCapture(hwnd);
                 }
-                w.dragging = true;
-                w.drag_offset = POINT {
-                    x: pt.x - w.screen_x,
-                    y: pt.y - w.screen_y,
+                let (wx, wy, ww, wh, dpi_scale) = {
+                    let w = &mut app.widgets[widget_idx];
+                    w.dragging = true;
+                    w.drag_offset = POINT {
+                        x: pt.x - w.screen_x,
+                        y: pt.y - w.screen_y,
+                    };
+                    (w.screen_x, w.screen_y, w.surface.width, w.surface.height, w.dpi_scale)
                 };
                 if app.grid_overlay.is_none() {
                     if let Some(mut ov) = GridOverlay::create(
                         app.hinstance,
                         &app.grid_class_wide,
-                        w.dpi_scale,
+                        pt,
+                        dpi_scale,
                     ) {
-                        let drag_rect = SnapRect {
-                            x: w.screen_x,
-                            y: w.screen_y,
-                            w: w.surface.width,
-                            h: w.surface.height,
-                        };
+                        let drag_rect = SnapRect { x: wx, y: wy, w: ww, h: wh };
                         let alt_bypass = unsafe { GetKeyState(VK_MENU) } < 0;
                         let snap = crate::grid::SnapResult {
-                            x: w.screen_x,
-                            y: w.screen_y,
+                            x: wx,
+                            y: wy,
                             guides: Vec::new(),
                             snapped_kind: None,
                         };
@@ -1997,13 +2195,11 @@ unsafe extern "system" fn widget_wnd_proc(
             0
         }
         WM_MOUSEMOVE => {
-            let app = unsafe { &mut *app_ptr };
-            let w = unsafe { &mut *widget_ptr };
-            if w.dragging {
+            if app.widgets[widget_idx].dragging {
                 let mut pt = POINT::default();
                 unsafe { GetCursorPos(&mut pt) };
-                let raw_x = pt.x - w.drag_offset.x;
-                let raw_y = pt.y - w.drag_offset.y;
+                let raw_x = pt.x - app.widgets[widget_idx].drag_offset.x;
+                let raw_y = pt.y - app.widgets[widget_idx].drag_offset.y;
 
                 let mut others = Vec::with_capacity(app.widgets.len());
                 for other in &app.widgets {
@@ -2016,43 +2212,57 @@ unsafe extern "system" fn widget_wnd_proc(
                         });
                     }
                 }
+                let cur_work = query_work_area_for_point(pt);
+                if let Some(ref ov) = app.grid_overlay {
+                    if ov.work_rect != cur_work {
+                        let dpi_scale = app.widgets[widget_idx].dpi_scale;
+                        app.grid_overlay =
+                            GridOverlay::create(app.hinstance, &app.grid_class_wide, pt, dpi_scale);
+                    }
+                }
                 let work_rect = app
                     .grid_overlay
                     .as_ref()
                     .map(|ov| ov.work_rect)
-                    .unwrap_or_else(query_work_area);
+                    .unwrap_or(cur_work);
                 let alt_bypass = unsafe { GetKeyState(VK_MENU) } < 0;
-                let snap = compute_snap(
-                    raw_x,
-                    raw_y,
-                    w.surface.width,
-                    w.surface.height,
-                    work_rect,
-                    w.dpi_scale,
-                    app.grid_snap_px,
-                    &others,
-                    alt_bypass,
-                );
-                w.screen_x = snap.x;
-                w.screen_y = snap.y;
-                unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        0,
-                        w.screen_x,
-                        w.screen_y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                if let Some(ref mut ov) = app.grid_overlay {
-                    let drag_rect = SnapRect {
+                let snap = {
+                    let w = &app.widgets[widget_idx];
+                    compute_snap(
+                        raw_x,
+                        raw_y,
+                        w.surface.width,
+                        w.surface.height,
+                        work_rect,
+                        w.dpi_scale,
+                        app.grid_snap_px,
+                        &others,
+                        alt_bypass,
+                    )
+                };
+                let drag_rect = {
+                    let w = &mut app.widgets[widget_idx];
+                    w.screen_x = snap.x;
+                    w.screen_y = snap.y;
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            0,
+                            w.screen_x,
+                            w.screen_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    SnapRect {
                         x: w.screen_x,
                         y: w.screen_y,
                         w: w.surface.width,
                         h: w.surface.height,
-                    };
+                    }
+                };
+                if let Some(ref mut ov) = app.grid_overlay {
                     ov.render(
                         app.grid_snap_px,
                         drag_rect,
@@ -2062,73 +2272,100 @@ unsafe extern "system" fn widget_wnd_proc(
                     );
                 }
             } else {
-                if !w.tracking_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    unsafe { TrackMouseEvent(&mut tme) };
-                    w.tracking_leave = true;
-                }
-                let cx = (lparam & 0xFFFF) as i16 as i32;
-                let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let hit = hit_test_button(w, cx, cy).map(|(idx, _)| idx);
-                if hit != w.hovered_meter {
-                    w.hovered_meter = hit;
-                    app.repaint_single_widget(widget_ptr);
+                let need_repaint = {
+                    let w = &mut app.widgets[widget_idx];
+                    if !w.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as DWORD,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe { TrackMouseEvent(&mut tme) };
+                        w.tracking_leave = true;
+                    }
+                    let cx = (lparam & 0xFFFF) as i16 as i32;
+                    let cy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    let hit = hit_test_button(w, cx, cy).map(|(idx, _)| idx);
+                    if hit != w.hovered_meter {
+                        w.hovered_meter = hit;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if need_repaint {
+                    app.repaint_single_widget(widget_idx);
                 }
             }
             0
         }
         WM_MOUSELEAVE => {
-            let app = unsafe { &mut *app_ptr };
-            let w = unsafe { &mut *widget_ptr };
-            w.tracking_leave = false;
-            if w.hovered_meter.is_some() {
-                w.hovered_meter = None;
-                app.repaint_single_widget(widget_ptr);
+            let need_repaint = {
+                let w = &mut app.widgets[widget_idx];
+                w.tracking_leave = false;
+                if w.hovered_meter.is_some() {
+                    w.hovered_meter = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_repaint {
+                app.repaint_single_widget(widget_idx);
             }
             0
         }
         WM_LBUTTONUP => {
-            let app = unsafe { &mut *app_ptr };
-            let w = unsafe { &mut *widget_ptr };
-            if w.dragging {
-                w.dragging = false;
-                unsafe { ReleaseCapture() };
-                app.grid_overlay = None;
-                let lx = to_logical_coord(w.screen_x, w.dpi_scale);
-                let ly = to_logical_coord(w.screen_y, w.dpi_scale);
-                w.skin.x = lx;
-                w.skin.y = ly;
-                let _ = update_widget_keys_in_ini(
-                    &w.skin.path,
-                    &[("X", lx.to_string()), ("Y", ly.to_string())],
-                );
-            }
+            app.finish_widget_drag(widget_idx, true);
             0
         }
-        0x0215 /* WM_CAPTURECHANGED */ => {
-            let app = unsafe { &mut *app_ptr };
-            let w = unsafe { &mut *widget_ptr };
-            w.dragging = false;
-            app.grid_overlay = None;
+        WM_CAPTURECHANGED => {
+            app.finish_widget_drag(widget_idx, false);
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam & 0xFFFF) as u32;
+            let dpi_scale = if new_dpi > 0 { (new_dpi as f32) / 96.0 } else { 1.0 };
+            let suggested = lparam as *const RECT;
+            let resized = {
+                let w = &mut app.widgets[widget_idx];
+                w.dpi_scale = dpi_scale;
+                w.render_scale = dpi_scale * w.skin.scale;
+                let phys_w = ((w.skin.width as f32) * w.render_scale).round().max(1.0) as i32;
+                let phys_h = ((w.skin.height as f32) * w.render_scale).round().max(1.0) as i32;
+                if let Some(surface) = LayeredSurface::new(phys_w, phys_h) {
+                    w.surface = surface;
+                    if !suggested.is_null() {
+                        w.screen_x = unsafe { (*suggested).left };
+                        w.screen_y = unsafe { (*suggested).top };
+                    }
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            0,
+                            w.screen_x,
+                            w.screen_y,
+                            phys_w,
+                            phys_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if resized {
+                app.repaint_single_widget(widget_idx);
+            }
             0
         }
         WM_RBUTTONUP => {
-            unsafe { (*app_ptr).show_widget_menu(widget_ptr) };
+            app.show_widget_menu(widget_idx);
             0
         }
         WM_ERASEBKGND => 1,
-        WM_DESTROY => {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(link_ptr));
-            }
-            0
-        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -2166,6 +2403,50 @@ unsafe extern "system" fn cc_wnd_proc(
                 cc.scroll_y = (cc.scroll_y - (delta / 120.0) * 42.0).clamp(0.0, cc.max_scroll);
             }
             app.repaint_control_center();
+            if let Some(ref mut cc) = app.control_center {
+                let mut pt = POINT::default();
+                unsafe { GetCursorPos(&mut pt) };
+                let hit = cc.hit_test(pt.x - cc.screen_x, pt.y - cc.screen_y).map(|(i, _)| i);
+                if hit != cc.hovered_idx {
+                    cc.hovered_idx = hit;
+                    app.repaint_control_center();
+                }
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let app = unsafe { &mut *app_ptr };
+            let new_dpi = (wparam & 0xFFFF) as u32;
+            let dpi_scale = if new_dpi > 0 { (new_dpi as f32) / 96.0 } else { 1.0 };
+            let phys_w = ((CC_WIDTH as f32) * dpi_scale).round().max(1.0) as i32;
+            let phys_h = ((CC_HEIGHT as f32) * dpi_scale).round().max(1.0) as i32;
+            let suggested = lparam as *const RECT;
+            let mut changed = false;
+            if let Some(ref mut cc) = app.control_center {
+                if let Some(surface) = LayeredSurface::new(phys_w, phys_h) {
+                    cc.surface = surface;
+                    cc.dpi_scale = dpi_scale;
+                    if !suggested.is_null() {
+                        cc.screen_x = unsafe { (*suggested).left };
+                        cc.screen_y = unsafe { (*suggested).top };
+                    }
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            0,
+                            cc.screen_x,
+                            cc.screen_y,
+                            phys_w,
+                            phys_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                app.repaint_control_center();
+            }
             0
         }
         WM_KEYDOWN => {

@@ -31,8 +31,17 @@ pub enum PauseReason {
 }
 
 pub fn probe_desktop_host() -> DesktopHostInfo {
+    probe_desktop_host_inner(true)
+}
+
+/// Read-only probe for CLI `--probe-desktop` that does not send `0x052C` to Explorer.
+pub fn probe_desktop_host_readonly() -> DesktopHostInfo {
+    probe_desktop_host_inner(false)
+}
+
+fn probe_desktop_host_inner(allow_split_msg: bool) -> DesktopHostInfo {
     let progman = find_progman();
-    if progman != 0 {
+    if allow_split_msg && progman != 0 {
         let mut res = 0usize;
         unsafe {
             SendMessageTimeoutW(
@@ -172,8 +181,11 @@ pub fn attach_wallpaper_window(hwnd: HWND, info: &DesktopHostInfo) {
 }
 
 pub fn restore_desktop_wallpaper() {
-    unsafe {
-        SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, ptr::null_mut(), SPIF_SENDCHANGE);
+    let owner = find_desktop_owner();
+    if owner != 0 {
+        unsafe {
+            RedrawWindow(owner, ptr::null(), 0, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
     }
 }
 
@@ -329,6 +341,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires interactive Windows Explorer desktop session"]
     fn test_desktop_owner_keeps_owned_popup_above_owner() {
         let owner = find_desktop_owner();
         if owner == 0 {

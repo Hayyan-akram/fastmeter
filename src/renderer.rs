@@ -8,7 +8,7 @@ use crate::skin::{
     Align, ButtonAction, ButtonIcon, Color, FontWeight, MeterKind, Orientation, SkinConfig,
 };
 use crate::win32::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
@@ -206,8 +206,10 @@ impl Drop for GpCoverBitmap {
 pub struct RenderCache {
     families: HashMap<String, GpFontFamily>,
     fonts: HashMap<(String, u32, u8), GpFont>,
+    font_order: VecDeque<(String, u32, u8)>,
     formats: HashMap<(u8, u8), GpStringFormat>,
     brushes: HashMap<u32, GpBrush>,
+    brush_order: VecDeque<u32>,
     cover_bmp: Option<(u64, GpCoverBitmap)>,
 }
 
@@ -217,12 +219,16 @@ impl RenderCache {
         if let Some(b) = self.brushes.get(&key) {
             return Some(b.0);
         }
-        if self.brushes.len() > 256 {
-            self.brushes.clear();
+        // Evict one oldest brush at a time so multiple pointers held in the same draw call stay valid.
+        if self.brushes.len() >= 256 {
+            if let Some(oldest) = self.brush_order.pop_front() {
+                self.brushes.remove(&oldest);
+            }
         }
         let b = GpBrush::solid(color)?;
         let ptr = b.0;
         self.brushes.insert(key, b);
+        self.brush_order.push_back(key);
         Some(ptr)
     }
 
@@ -283,9 +289,15 @@ impl RenderCache {
             }
         }
         let ff = self.families.get(face)?;
+        if self.fonts.len() >= 128 {
+            if let Some(oldest) = self.font_order.pop_front() {
+                self.fonts.remove(&oldest);
+            }
+        }
         let font = GpFont::new(ff, px_size, weight)?;
         let ptr = font.0;
-        self.fonts.insert(key, font);
+        self.fonts.insert(key.clone(), font);
+        self.font_order.push_back(key);
         Some(ptr)
     }
 

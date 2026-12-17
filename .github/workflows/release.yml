@@ -34,39 +34,55 @@ jobs:
       - name: Resolve version & update manifests
         id: ver
         shell: pwsh
+        env:
+          GH_REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = if ("${{ inputs.version }}") {
-            "${{ inputs.version }}".TrimStart('v', 'V')
+          $tag = $env:GH_REF_NAME
+          $ver = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $env:INPUT_VERSION.Trim().TrimStart('v', 'V')
           } elseif ($tag -match '^[vV](.+)$') {
             $Matches[1]
           } else {
             (Get-Content Cargo.toml -Raw | Select-String '(?m)^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           }
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "tag=v$ver" >> $env:GITHUB_OUTPUT
+          if ($ver -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid SemVer version: $ver"
+          }
+          $numericVer = ($ver -split '-', 2)[0]
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "numeric_version=$numericVer" >> $env:GITHUB_OUTPUT
+          "tag=v$ver" >> $env:GITHUB_OUTPUT
 
           $cargo = Get-Content Cargo.toml -Raw
           $cargo = [regex]::Replace($cargo, '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"", 1)
           Set-Content Cargo.toml $cargo -NoNewline
 
           $iss = Get-Content installer/fastmeter.iss -Raw
-          $iss = [regex]::Replace($iss, '(?m)^#define AppVersion\s+"[^"]+"', "#define AppVersion `"$ver`"", 1)
+          $iss = [regex]::Replace($iss, '(?m)^#define AppVersion\s+"[^"]+"', "#define AppVersion `"$numericVer`"", 1)
           Set-Content installer/fastmeter.iss $iss -NoNewline
 
-      - name: Run tests
-        run: cargo test
+      - name: Run pure unit tests
+        run: cargo test --locked
 
       - name: Build release binary
         env:
           FASTMETER_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/version.json
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package setup exe, standalone exe, portable zip & version.json
         shell: pwsh
+        env:
+          FM_VER: ${{ steps.ver.outputs.version }}
+          FM_NUM_VER: ${{ steps.ver.outputs.numeric_version }}
+          FM_TAG: ${{ steps.ver.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_NOTES: ${{ inputs.notes }}
         run: |
-          $ver = "${{ steps.ver.outputs.version }}"
-          $tag = "${{ steps.ver.outputs.tag }}"
+          $ver = $env:FM_VER
+          $numVer = $env:FM_NUM_VER
+          $tag = $env:FM_TAG
+          $feedUrl = "https://github.com/$($env:GH_REPO)/releases/latest/download/version.json"
           New-Item -ItemType Directory -Force release-artifacts | Out-Null
 
           $exeAbs = (Resolve-Path "target/release/fastmeter.exe").Path
@@ -76,26 +92,36 @@ jobs:
           Copy-Item $exeAbs "stage/fastmeter.exe" -Force
           Copy-Item assets/skins stage/skins -Recurse -Force
           Copy-Item assets/wallpapers stage/wallpapers -Recurse -Force
-          Copy-Item assets/update.ini stage/update.ini -Force
+          Set-Content -Path "stage/update.ini" -Value "UpdateUrl=$feedUrl`r`n"
           Copy-Item README.md stage/README.md -Force
           Compress-Archive -Path stage/* -DestinationPath "release-artifacts/FastMeter-$tag-portable.zip" -CompressionLevel Optimal
+
+          New-Item -ItemType Directory -Force installer/Output | Out-Null
+          $stagedUpdateIni = Join-Path (Get-Location) "installer/Output/update.ini"
+          if (Test-Path $stagedUpdateIni) { Remove-Item $stagedUpdateIni -Force }
 
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           & $iscc "/DExePath=$exeAbs" installer/fastmeter.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 
           $setupOut = "release-artifacts/FastMeter-Setup-$ver.exe"
-          Copy-Item "installer/Output/FastMeter-Setup-$ver.exe" $setupOut -Force
+          Copy-Item "installer/Output/FastMeter-Setup-$numVer.exe" $setupOut -Force
 
           $sha = (Get-FileHash -Path $setupOut -Algorithm SHA256).Hash.ToLower()
-          $notes = if ("${{ inputs.notes }}") { "${{ inputs.notes }}" } else { "FastMeter $tag" }
+          $notes = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) { $env:INPUT_NOTES } else { "FastMeter $tag" }
           $manifest = [ordered]@{
             version = $ver
-            url     = "https://github.com/${{ github.repository }}/releases/download/$tag/FastMeter-Setup-$ver.exe"
+            url     = "https://github.com/$($env:GH_REPO)/releases/download/$tag/FastMeter-Setup-$ver.exe"
             sha256  = $sha
             notes   = $notes
           } | ConvertTo-Json -Depth 3
           Set-Content -Path release-artifacts/version.json -Value $manifest -Encoding UTF8
+
+          $sums = Get-ChildItem release-artifacts -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          Set-Content -Path release-artifacts/SHA256SUMS.txt -Value $sums -Encoding ASCII
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -108,3 +134,4 @@ jobs:
             release-artifacts/fastmeter.exe
             release-artifacts/FastMeter-${{ steps.ver.outputs.tag }}-portable.zip
             release-artifacts/version.json
+            release-artifacts/SHA256SUMS.txt

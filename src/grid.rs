@@ -226,6 +226,43 @@ pub fn compute_auto_arrange(
     positions
 }
 
+pub fn query_monitor_rects_for_point(pt: POINT) -> (RECT, RECT) {
+    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+        ..Default::default()
+    };
+    if mon != 0 && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+        return (mi.rcMonitor, mi.rcWork);
+    }
+    let fallback = query_work_area();
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800),
+        bottom: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600),
+    };
+    (full, fallback)
+}
+
+pub fn query_work_area_for_point(pt: POINT) -> RECT {
+    query_monitor_rects_for_point(pt).1
+}
+
+pub fn query_work_area_for_hwnd(hwnd: HWND) -> RECT {
+    if hwnd != 0 {
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+            ..Default::default()
+        };
+        if mon != 0 && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+            return mi.rcWork;
+        }
+    }
+    query_work_area()
+}
+
 pub fn query_work_area() -> RECT {
     let mut rc = RECT::default();
     let ok = unsafe {
@@ -259,9 +296,10 @@ impl GridOverlay {
     pub fn create(
         hinstance: HINSTANCE,
         class_wide: &[u16],
+        anchor_pt: POINT,
         dpi_scale: f32,
     ) -> Option<Self> {
-        let work_rect = query_work_area();
+        let work_rect = query_work_area_for_point(anchor_pt);
         let width = (work_rect.right - work_rect.left).max(1);
         let height = (work_rect.bottom - work_rect.top).max(1);
         let surface = LayeredSurface::new(width, height)?;
@@ -388,10 +426,8 @@ impl GridOverlay {
             let ly = ((drag_rect.y as f32) / s).round() as i32;
             let mode_str = if bypass_alt {
                 "Free (Alt)"
-            } else if let Some(kind) = snap.snapped_kind {
-                kind
             } else {
-                "Free"
+                snap.snapped_kind.unwrap_or("Free")
             };
             let label = format!("X: {lx}  Y: {ly}  •  {mode_str}");
             let pill_w = 188.0 * s;
@@ -509,5 +545,23 @@ mod tests {
         assert_eq!(pos[2], (1086, 360));
         // 4th widget (260px tall) overflows 720-16=704 bottom -> wraps cleanly to column 2!
         assert_eq!(pos[3], (1086 - 264 - 10, 16));
+    }
+
+    #[test]
+    fn test_snap_and_auto_arrange_on_secondary_monitor_rect() {
+        let secondary_work = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1032,
+        };
+        let snap = compute_snap(1900, 10, 264, 98, secondary_work, 1.0, 12, &[], false);
+        assert!(snap.x >= secondary_work.left);
+        assert!(snap.x + 264 <= secondary_work.right);
+
+        let sizes = vec![(264, 98), (264, 226)];
+        let pos = compute_auto_arrange(&sizes, secondary_work, 1.0);
+        assert_eq!(pos[0], (3840 - 16 - 264, 16));
+        assert_eq!(pos[1], (3840 - 16 - 264, 124));
     }
 }

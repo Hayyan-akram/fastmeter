@@ -3,6 +3,76 @@
 use crate::win32::*;
 use std::collections::HashMap;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const DEVPROP_TYPE_MASK: u32 = 0x0FFF;
+const DEVPROP_TYPE_SBYTE: u32 = 0x0002;
+const DEVPROP_TYPE_BYTE: u32 = 0x0003;
+const DEVPROP_TYPE_INT16: u32 = 0x0004;
+const DEVPROP_TYPE_UINT16: u32 = 0x0005;
+const DEVPROP_TYPE_INT32: u32 = 0x0006;
+const DEVPROP_TYPE_UINT32: u32 = 0x0007;
+const DEVPROP_TYPE_GUID: u32 = 0x000D;
+const DEVPROP_TYPE_BOOLEAN: u32 = 0x0011;
+const DEVPROP_TYPE_STRING: u32 = 0x0012;
+
+/// Background device & Bluetooth battery scanner so PnP/CFGMGR32 queries never stall UI ticks.
+pub struct DeviceWatcher {
+    devices: Arc<Mutex<Vec<ConnectedDevice>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeviceWatcher {
+    pub fn start() -> Self {
+        let devices = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let d_arc = Arc::clone(&devices);
+        let s_arc = Arc::clone(&stop);
+
+        let thread = std::thread::spawn(move || {
+            while !s_arc.load(Ordering::Relaxed) {
+                let scanned = scan_connected_devices();
+                if let Ok(mut g) = d_arc.lock() {
+                    *g = scanned;
+                }
+                if s_arc.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::park_timeout(Duration::from_millis(2500));
+            }
+        });
+
+        Self {
+            devices,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn nudge(&self) {
+        if let Some(ref h) = self.thread {
+            h.thread().unpark();
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<ConnectedDevice> {
+        self.devices.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for DeviceWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceIcon {
@@ -164,7 +234,7 @@ pub fn scan_connected_devices() -> Vec<ConnectedDevice> {
     };
 
     let h_find = unsafe { BluetoothFindFirstDevice(&params, &mut info) };
-    if h_find != 0 {
+    if h_find != 0 && h_find != -1 {
         loop {
             if info.fConnected != 0 {
                 let name = utf16_z_to_string(&info.szName);
@@ -271,17 +341,17 @@ fn read_devnode_battery(devinst: DWORD) -> Option<u8> {
     if cr != 0 || size == 0 {
         return None;
     }
-    // DEVPROP_TYPE_BYTE (3) or UINT32 (7) / INT32 (6)
-    let val = match size {
-        1 => buf[0] as u32,
-        4 => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-        _ => buf[0] as u32,
+    let val = match (prop_type & DEVPROP_TYPE_MASK, size) {
+        (DEVPROP_TYPE_BYTE, 1..) | (DEVPROP_TYPE_SBYTE, 1..) => buf[0] as u32,
+        (DEVPROP_TYPE_UINT16 | DEVPROP_TYPE_INT16, 2..) => {
+            u16::from_le_bytes([buf[0], buf[1]]) as u32
+        }
+        (DEVPROP_TYPE_UINT32 | DEVPROP_TYPE_INT32, 4..) => {
+            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
+        }
+        _ => return None,
     };
-    if val <= 100 {
-        Some(val as u8)
-    } else {
-        None
-    }
+    (val <= 100).then_some(val as u8)
 }
 
 fn read_devnode_bool(devinst: DWORD, key: &DEVPROPKEY) -> Option<bool> {
@@ -291,7 +361,7 @@ fn read_devnode_bool(devinst: DWORD, key: &DEVPROPKEY) -> Option<bool> {
     let cr = unsafe {
         CM_Get_DevNode_PropertyW(devinst, key, &mut prop_type, &mut val, &mut size, 0)
     };
-    if cr == 0 && size >= 1 {
+    if cr == 0 && (prop_type & DEVPROP_TYPE_MASK) == DEVPROP_TYPE_BOOLEAN && size >= 1 {
         Some(val != 0)
     } else {
         None
@@ -317,7 +387,10 @@ fn read_devnode_guid(devinst: DWORD, key: &DEVPROPKEY) -> Option<GUID> {
             0,
         )
     };
-    if cr == 0 && size == std::mem::size_of::<GUID>() as u32 {
+    if cr == 0
+        && (prop_type & DEVPROP_TYPE_MASK) == DEVPROP_TYPE_GUID
+        && size == std::mem::size_of::<GUID>() as u32
+    {
         Some(guid)
     } else {
         None
@@ -330,7 +403,7 @@ fn read_devnode_string(devinst: DWORD, key: &DEVPROPKEY) -> Option<String> {
     unsafe {
         CM_Get_DevNode_PropertyW(devinst, key, &mut prop_type, ptr::null_mut(), &mut size, 0);
     }
-    if size < 2 || size > 4096 {
+    if (prop_type & DEVPROP_TYPE_MASK) != DEVPROP_TYPE_STRING || size < 2 || size > 4096 {
         return None;
     }
     let mut buf = vec![0u16; (size as usize).div_ceil(2)];

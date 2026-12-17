@@ -6,12 +6,13 @@ use crate::skin::{
     BatteryField, DiskField, MeasureDef, MeasureKind, NetUnit, RamField,
 };
 use crate::win32::{
-    to_wide, FreeMibTable, GetBestInterface, GetCurrentProcess, GetDiskFreeSpaceExW,
-    GetIfTable2, GetLocalTime, GetSystemPowerStatus, GetSystemTimes, GetTickCount64,
-    GlobalMemoryStatusEx, K32GetProcessMemoryInfo, WlanCloseHandle, WlanEnumInterfaces,
-    WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, FILETIME, GUID, MEMORYSTATUSEX,
-    MIB_IF_ROW2, MIB_IF_TABLE2, PROCESS_MEMORY_COUNTERS, SYSTEMTIME, SYSTEM_POWER_STATUS,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WLAN_INTF_OPCODE_CURRENT_CONNECTION,
+    qpc_freq, qpc_now, to_wide, FreeMibTable, GetBestInterface, GetCurrentProcess,
+    GetDiskFreeSpaceExW, GetIfTable2, GetLocalTime, GetSystemPowerStatus, GetSystemTimes,
+    GetTickCount64, GlobalMemoryStatusEx, K32GetProcessMemoryInfo, WlanCloseHandle,
+    WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, FILETIME, GUID,
+    MEMORYSTATUSEX, MIB_IF_ROW2, MIB_IF_TABLE2, PROCESS_MEMORY_COUNTERS, SYSTEMTIME,
+    SYSTEM_POWER_STATUS, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
+    WLAN_INTF_OPCODE_CURRENT_CONNECTION,
 };
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
@@ -45,7 +46,9 @@ pub struct SystemSampler {
 
     prev_net_in: u64,
     prev_net_out: u64,
-    prev_net_ms: u64,
+    prev_net_qpc: i64,
+    prev_net_if: Option<u32>,
+    qpc_freq_val: i64,
     net_in_bps: f64,
     net_out_bps: f64,
     net_initialized: bool,
@@ -53,7 +56,6 @@ pub struct SystemSampler {
     pub net_name: String,
 
     pub devices: Vec<ConnectedDevice>,
-    last_device_scan_ms: u64,
     pub media: MediaState,
 
     pub boot_ms: f64,
@@ -68,14 +70,15 @@ impl SystemSampler {
             cpu_pct: 0.0,
             prev_net_in: 0,
             prev_net_out: 0,
-            prev_net_ms: 0,
+            prev_net_qpc: 0,
+            prev_net_if: None,
+            qpc_freq_val: qpc_freq().max(1),
             net_in_bps: 0.0,
             net_out_bps: 0.0,
             net_initialized: false,
             net_type: String::from("Checking"),
             net_name: String::from("..."),
             devices: Vec::new(),
-            last_device_scan_ms: 0,
             media: MediaState::default(),
             boot_ms,
         };
@@ -83,15 +86,12 @@ impl SystemSampler {
         s
     }
 
-    pub fn tick_shared(&mut self, need_cpu: bool, need_net: bool, need_devices: bool) {
+    pub fn tick_shared(&mut self, need_cpu: bool, need_net: bool) {
         if need_cpu {
             self.sample_cpu();
         }
         if need_net {
             self.sample_network();
-        }
-        if need_devices {
-            self.refresh_devices_if_due();
         }
     }
 
@@ -101,13 +101,9 @@ impl SystemSampler {
         }
     }
 
-    pub fn refresh_devices_if_due(&mut self) {
-        let now_ms = unsafe { GetTickCount64() };
-        if self.last_device_scan_ms == 0 || now_ms.saturating_sub(self.last_device_scan_ms) >= 2500
-        {
-            self.devices = scan_connected_devices();
-            self.last_device_scan_ms = now_ms;
-        }
+    /// Synchronous scan used only by the CLI `--probe` diagnostic.
+    pub fn refresh_devices_sync(&mut self) {
+        self.devices = scan_connected_devices();
     }
 
     fn sample_cpu(&mut self) {
@@ -147,8 +143,8 @@ impl SystemSampler {
         let mut total_out: u64 = 0;
         let mut best_if_idx = 0u32;
         let has_best = unsafe { GetBestInterface(0x0808_0808, &mut best_if_idx) } == 0;
-        let mut primary_match: Option<(String, String)> = None;
-        let mut fallback_match: Option<(u8, String, String)> = None;
+        let mut primary_match: Option<(u32, String, String, u64, u64)> = None;
+        let mut fallback_match: Option<(u8, u32, String, String, u64, u64)> = None;
 
         unsafe {
             let count = (*table).NumEntries as usize;
@@ -171,42 +167,58 @@ impl SystemSampler {
                 if row.MediaConnectState == 1 {
                     let (kind, name, rank) = classify_net_row(row);
                     if has_best && row.InterfaceIndex == best_if_idx {
-                        primary_match = Some((kind, name));
+                        primary_match =
+                            Some((row.InterfaceIndex, kind, name, row.InOctets, row.OutOctets));
                     } else if fallback_match
                         .as_ref()
-                        .is_none_or(|(best_r, _, _)| rank > *best_r)
+                        .is_none_or(|(best_r, ..)| rank > *best_r)
                     {
-                        fallback_match = Some((rank, kind, name));
+                        fallback_match = Some((
+                            rank,
+                            row.InterfaceIndex,
+                            kind,
+                            name,
+                            row.InOctets,
+                            row.OutOctets,
+                        ));
                     }
                 }
             }
             FreeMibTable(table as *mut _);
         }
 
-        if let Some((k, n)) = primary_match {
-            self.net_type = k;
-            self.net_name = n;
-        } else if let Some((_, k, n)) = fallback_match {
-            self.net_type = k;
-            self.net_name = n;
-        } else {
-            self.net_type = String::from("Offline");
-            self.net_name = String::from("Disconnected");
-        }
+        let (selected_if, net_in_octets, net_out_octets) =
+            if let Some((if_idx, k, n, rx, tx)) = primary_match {
+                self.net_type = k;
+                self.net_name = n;
+                (Some(if_idx), rx, tx)
+            } else if let Some((_, if_idx, k, n, rx, tx)) = fallback_match {
+                self.net_type = k;
+                self.net_name = n;
+                (Some(if_idx), rx, tx)
+            } else {
+                self.net_type = String::from("Offline");
+                self.net_name = String::from("Disconnected");
+                (None, total_in, total_out)
+            };
 
-        let now_ms = unsafe { GetTickCount64() };
-        if self.net_initialized && now_ms > self.prev_net_ms {
-            let dt = (now_ms - self.prev_net_ms) as f64 / 1000.0;
+        let now_qpc = qpc_now();
+        if self.net_initialized && self.prev_net_if == selected_if && now_qpc > self.prev_net_qpc {
+            let dt = (now_qpc - self.prev_net_qpc) as f64 / (self.qpc_freq_val as f64);
             if dt > 0.05 {
-                let d_in = total_in.saturating_sub(self.prev_net_in);
-                let d_out = total_out.saturating_sub(self.prev_net_out);
+                let d_in = net_in_octets.saturating_sub(self.prev_net_in);
+                let d_out = net_out_octets.saturating_sub(self.prev_net_out);
                 self.net_in_bps = (d_in as f64) / dt;
                 self.net_out_bps = (d_out as f64) / dt;
             }
+        } else {
+            self.net_in_bps = 0.0;
+            self.net_out_bps = 0.0;
         }
-        self.prev_net_in = total_in;
-        self.prev_net_out = total_out;
-        self.prev_net_ms = now_ms;
+        self.prev_net_in = net_in_octets;
+        self.prev_net_out = net_out_octets;
+        self.prev_net_qpc = now_qpc;
+        self.prev_net_if = selected_if;
         self.net_initialized = true;
     }
 }
@@ -479,7 +491,7 @@ fn query_wifi_ssid(if_guid: &GUID) -> Option<String> {
             let count = (*list).dwNumberOfItems as usize;
             let infos = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), count);
             for info in infos {
-                if info.InterfaceGuid == *if_guid || info.isState == 1 {
+                if wlan_interface_matches(&info.InterfaceGuid, if_guid, info.isState) {
                     let mut size = 0u32;
                     let mut data: *mut std::ffi::c_void = ptr::null_mut();
                     let mut op_type = 0u32;
@@ -519,6 +531,11 @@ fn query_wifi_ssid(if_guid: &GUID) -> Option<String> {
 
     unsafe { WlanCloseHandle(handle, ptr::null_mut()) };
     result
+}
+
+#[inline]
+pub fn wlan_interface_matches(info_guid: &GUID, target_guid: &GUID, is_state: i32) -> bool {
+    *info_guid == *target_guid && is_state == 1
 }
 
 fn query_disk(drive: &str) -> (f64, f64, f64, f64) {
@@ -737,6 +754,25 @@ mod tests {
             "2.5 MB/s"
         );
         assert_eq!(format_uptime(90061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn test_wlan_interface_matches_requires_both_guid_and_state() {
+        let g1 = GUID {
+            data1: 1,
+            data2: 2,
+            data3: 3,
+            data4: [4; 8],
+        };
+        let g2 = GUID {
+            data1: 9,
+            data2: 2,
+            data3: 3,
+            data4: [4; 8],
+        };
+        assert!(wlan_interface_matches(&g1, &g1, 1));
+        assert!(!wlan_interface_matches(&g1, &g1, 0));
+        assert!(!wlan_interface_matches(&g2, &g1, 1));
     }
 }
 

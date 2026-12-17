@@ -72,9 +72,11 @@ pub struct CcViewModel<'a> {
     pub wp_cfg: Option<&'a WallpaperConfig>,
     pub wp_user_paused: bool,
     pub wp_pause_reason: PauseReason,
+    pub wp_error: Option<&'a str>,
     pub wp_files: &'a [String],
     pub logon_task_enabled: bool,
     pub reg_startup_enabled: bool,
+    pub hotkey_failures: &'a [&'static str],
     pub update_status: &'a UpdateStatus,
 }
 
@@ -92,9 +94,26 @@ pub struct ControlCenterWindow {
     pub dragging: bool,
     pub drag_offset: POINT,
     pub tracking_leave: bool,
+    pub clip_y: Option<(f32, f32)>,
 }
 
 impl ControlCenterWindow {
+    pub fn push_hit_box(&mut self, x: f32, y: f32, w: f32, h: f32, action: CcAction) {
+        let (vis_y, vis_bottom) = match self.clip_y {
+            Some((top, bottom)) => (y.max(top), (y + h).min(bottom)),
+            None => (y, y + h),
+        };
+        if vis_bottom > vis_y {
+            self.hit_boxes.push(HitBox {
+                x,
+                y: vis_y,
+                w,
+                h: vis_bottom - vis_y,
+                action,
+            });
+        }
+    }
+
     pub fn hit_test(&self, client_x: i32, client_y: i32) -> Option<(usize, CcAction)> {
         let lx = (client_x as f32) / self.dpi_scale;
         let ly = (client_y as f32) / self.dpi_scale;
@@ -343,6 +362,7 @@ pub fn render_control_center(
     let cx = 176.0f32;
     let cw = 468.0f32;
     let top_y = 64.0f32;
+    cc.clip_y = None;
 
     match vm.tab {
         CcTab::Wallpapers => {
@@ -352,10 +372,11 @@ pub fn render_control_center(
             cc.max_scroll = render_widgets_tab(&g, cache, cc, vm, cx, top_y, cw, s);
         }
         CcTab::System => {
-            cc.max_scroll = 0.0;
-            render_system_tab(&g, cache, cc, vm, cx, top_y, cw, s);
+            cc.max_scroll = render_system_tab(&g, cache, cc, vm, cx, top_y, cw, s);
         }
     }
+    cc.clip_y = None;
+    cc.scroll_y = cc.scroll_y.clamp(0.0, cc.max_scroll);
     }
     if cc.hwnd != 0 {
         cc.surface.present(cc.hwnd, cc.screen_x, cc.screen_y);
@@ -404,7 +425,9 @@ fn render_wallpapers_tab(
         1.0 * s,
     );
 
-    let (status_txt, status_col) = if !wp.enabled {
+    let (status_txt, status_col) = if let Some(err) = vm.wp_error {
+        (err, Color::from_rgba(252, 165, 165, 245))
+    } else if !wp.enabled {
         ("Disabled", Color::from_rgba(148, 163, 184, 210))
     } else {
         match vm.wp_pause_reason {
@@ -466,18 +489,32 @@ fn render_wallpapers_tab(
         CcAction::ToggleWpEnabled,
     );
 
-    // 2-column wallpaper grid
+    // 2-column wallpaper grid (clipped strictly below header card)
+    let clip_top = y + 62.0;
+    let clip_bottom = CC_HEIGHT as f32 - 12.0;
     let mut cur_y = y + 66.0 - vm.scroll_y;
     let col_w = (w - 12.0) * 0.5;
     let card_h = 68.0f32;
     let rows = vm.wp_files.len().div_ceil(2);
+
+    cc.clip_y = Some((clip_top, clip_bottom));
+    unsafe {
+        GdipSetClipRect(
+            g.0,
+            (x - 2.0) * s,
+            clip_top * s,
+            (w + 4.0) * s,
+            (clip_bottom - clip_top) * s,
+            COMBINE_MODE_REPLACE,
+        );
+    }
 
     for (idx, fname) in vm.wp_files.iter().enumerate() {
         let col = idx % 2;
         let row = idx / 2;
         let cx = x + (col as f32) * (col_w + 12.0);
         let cy = cur_y + (row as f32) * (card_h + 10.0);
-        if cy + card_h < 60.0 || cy > CC_HEIGHT as f32 - 12.0 {
+        if cy + card_h <= clip_top || cy >= clip_bottom {
             continue;
         }
 
@@ -555,13 +592,13 @@ fn render_wallpapers_tab(
             Align::Near,
         );
 
-        cc.hit_boxes.push(HitBox {
-            x: cx,
-            y: cy,
-            w: col_w,
-            h: card_h,
-            action: CcAction::SelectWallpaper(fname.clone()),
-        });
+        cc.push_hit_box(
+            cx,
+            cy,
+            col_w,
+            card_h,
+            CcAction::SelectWallpaper(fname.clone()),
+        );
     }
 
     cur_y += (rows as f32) * (card_h + 10.0) + 6.0;
@@ -585,13 +622,13 @@ fn render_wallpapers_tab(
         ),
     ];
     for (label, val, action) in toggles {
-        if cur_y + 34.0 >= 60.0 && cur_y <= CC_HEIGHT as f32 - 10.0 {
+        if cur_y + 34.0 > clip_top && cur_y < clip_bottom {
             draw_toggle_row(g, cache, cc, x, cur_y, w, 34.0, s, label, val, action);
         }
         cur_y += 38.0;
     }
 
-    if cur_y + 32.0 >= 60.0 && cur_y <= CC_HEIGHT as f32 - 6.0 {
+    if cur_y + 34.0 > clip_top && cur_y + 4.0 < clip_bottom {
         draw_pill_button(
             g,
             cache,
@@ -608,8 +645,13 @@ fn render_wallpapers_tab(
     }
     cur_y += 42.0;
 
+    cc.clip_y = None;
+    unsafe { GdipResetClip(g.0) };
+
     let content_bottom = cur_y + vm.scroll_y;
-    (content_bottom - (CC_HEIGHT as f32 - 16.0)).max(0.0)
+    let max_scroll = (content_bottom - clip_bottom).max(0.0);
+    draw_scrollbar(g, x + w + 4.0, clip_top, clip_bottom - clip_top, vm.scroll_y, max_scroll, s);
+    max_scroll
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -695,10 +737,24 @@ fn render_widgets_tab(
         CcAction::OpenSkinsDir,
     );
 
+    let clip_top = y + 38.0;
+    let clip_bottom = CC_HEIGHT as f32 - 12.0;
+    cc.clip_y = Some((clip_top, clip_bottom));
+    unsafe {
+        GdipSetClipRect(
+            g.0,
+            (x - 2.0) * s,
+            clip_top * s,
+            (w + 4.0) * s,
+            (clip_bottom - clip_top) * s,
+            COMBINE_MODE_REPLACE,
+        );
+    }
+
     let mut cur_y = y + 42.0 - vm.scroll_y;
     let card_h = 76.0f32;
     for (idx, skin) in vm.skins.iter().enumerate() {
-        if cur_y + card_h >= 60.0 && cur_y <= CC_HEIGHT as f32 - 10.0 {
+        if cur_y + card_h > clip_top && cur_y < clip_bottom {
             draw_rounded_box(
                 g,
                 x * s,
@@ -794,8 +850,13 @@ fn render_widgets_tab(
         cur_y += card_h + 10.0;
     }
 
+    cc.clip_y = None;
+    unsafe { GdipResetClip(g.0) };
+
     let content_bottom = cur_y + vm.scroll_y;
-    (content_bottom - (CC_HEIGHT as f32 - 16.0)).max(0.0)
+    let max_scroll = (content_bottom - clip_bottom).max(0.0);
+    draw_scrollbar(g, x + w + 4.0, clip_top, clip_bottom - clip_top, vm.scroll_y, max_scroll, s);
+    max_scroll
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -808,7 +869,7 @@ fn render_system_tab(
     y: f32,
     w: f32,
     s: f32,
-) {
+) -> f32 {
     let mut cur_y = y;
     draw_text(
         g,
@@ -934,7 +995,7 @@ fn render_system_tab(
     }
     cur_y += box_h + 14.0;
 
-    let card_h = 74.0;
+    let card_h = 84.0;
     let is_avail = matches!(vm.update_status, UpdateStatus::Available(_));
     draw_rounded_box(
         g,
@@ -1025,18 +1086,23 @@ fn render_system_tab(
         ),
     };
 
-    draw_text(
+    draw_text_aligned(
         g,
         cache,
         status_line,
         x + 14.0,
-        cur_y + 39.0,
+        cur_y + 34.0,
         w - 154.0,
-        18.0,
+        40.0,
         s,
         8.5,
         FontWeight::Regular,
-        Color::from_rgba(167, 243, 208, 225),
+        if matches!(vm.update_status, UpdateStatus::Error(_)) {
+            Color::from_rgba(252, 165, 165, 240)
+        } else {
+            Color::from_rgba(167, 243, 208, 225)
+        },
+        Align::Near,
         Align::Near,
     );
     draw_pill_button(
@@ -1044,7 +1110,7 @@ fn render_system_tab(
         cache,
         cc,
         x + w - 134.0,
-        cur_y + 33.0,
+        cur_y + 36.0,
         122.0,
         30.0,
         &btn_label,
@@ -1052,6 +1118,31 @@ fn render_system_tab(
         vm.hovered_idx,
         btn_action,
     );
+    cur_y += card_h + 8.0;
+
+    if !vm.hotkey_failures.is_empty() {
+        let warn = format!(
+            "Hotkey conflict ({}): {}",
+            vm.hotkey_failures.len(),
+            vm.hotkey_failures.join(", ")
+        );
+        draw_text_aligned(
+            g,
+            cache,
+            &warn,
+            x + 4.0,
+            cur_y,
+            w - 8.0,
+            24.0,
+            s,
+            8.0,
+            FontWeight::Regular,
+            Color::from_rgba(251, 191, 36, 235),
+            Align::Near,
+            Align::Near,
+        );
+    }
+    0.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1197,13 +1288,48 @@ fn draw_toggle_switch(
         0.0,
     );
 
-    cc.hit_boxes.push(HitBox {
-        x,
-        y,
-        w,
-        h,
-        action,
-    });
+    cc.push_hit_box(x, y, w, h, action);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_scrollbar(
+    g: &GpGraphics,
+    x: f32,
+    y: f32,
+    track_h: f32,
+    scroll_y: f32,
+    max_scroll: f32,
+    s: f32,
+) {
+    if max_scroll <= 1.0 || track_h <= 20.0 {
+        return;
+    }
+    draw_rounded_box(
+        g,
+        x * s,
+        y * s,
+        4.0 * s,
+        track_h * s,
+        2.0 * s,
+        Color::from_rgba(255, 255, 255, 14),
+        Color::TRANSPARENT,
+        0.0,
+    );
+    let ratio = (track_h / (track_h + max_scroll)).clamp(0.18, 0.9);
+    let thumb_h = (track_h * ratio).max(24.0);
+    let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = y + (track_h - thumb_h) * frac;
+    draw_rounded_box(
+        g,
+        x * s,
+        thumb_y * s,
+        4.0 * s,
+        thumb_h * s,
+        2.0 * s,
+        Color::from_rgba(125, 211, 252, 160),
+        Color::TRANSPARENT,
+        0.0,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1260,13 +1386,7 @@ fn draw_pill_button(
         fg,
         Align::Center,
     );
-    cc.hit_boxes.push(HitBox {
-        x,
-        y,
-        w,
-        h,
-        action,
-    });
+    cc.push_hit_box(x, y, w, h, action);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1284,12 +1404,45 @@ fn draw_text(
     color: Color,
     align: Align,
 ) {
+    draw_text_aligned(
+        g,
+        cache,
+        text,
+        x,
+        y,
+        w,
+        h,
+        s,
+        pt,
+        weight,
+        color,
+        align,
+        Align::Center,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_aligned(
+    g: &GpGraphics,
+    cache: &mut RenderCache,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    s: f32,
+    pt: f32,
+    weight: FontWeight,
+    color: Color,
+    h_align: Align,
+    v_align: Align,
+) {
     if text.is_empty() || color.alpha() == 0 {
         return;
     }
     if let (Some(font), Some(sf), Some(brush)) = (
         cache.get_font("Segoe UI", pt * 1.3333 * s, weight),
-        cache.get_format(align, Align::Center),
+        cache.get_format(h_align, v_align),
         cache.get_brush(color),
     ) {
         let wide = to_wide(text);
@@ -1335,6 +1488,7 @@ mod tests {
             dragging: false,
             drag_offset: POINT::default(),
             tracking_leave: false,
+            clip_y: None,
         }
     }
 
@@ -1412,9 +1566,11 @@ mod tests {
             wp_cfg: Some(&wp_cfg),
             wp_user_paused: false,
             wp_pause_reason: PauseReason::None,
+            wp_error: None,
             wp_files: &wp_files,
             logon_task_enabled: true,
             reg_startup_enabled: false,
+            hotkey_failures: &[],
             update_status: &UpdateStatus::Idle,
         };
         render_control_center(&mut cc, &vm_wp, &mut cache);
@@ -1481,5 +1637,59 @@ mod tests {
             .hit_boxes
             .iter()
             .any(|h| h.action == CcAction::CheckUpdates));
+    }
+
+    #[test]
+    fn test_scrolled_wallpaper_cards_do_not_overlap_header_hitboxes() {
+        let _gdip = GdiplusGuard::new().expect("gdi+");
+        let mut cache = RenderCache::default();
+        let mut cc = sample_window(1.0);
+        let wp_cfg = WallpaperConfig {
+            enabled: true,
+            active: "w0.hlsl".to_string(),
+            ..Default::default()
+        };
+        let wp_files: Vec<String> = (0..12).map(|i| format!("w{i}.hlsl")).collect();
+        let vm = CcViewModel {
+            tab: CcTab::Wallpapers,
+            scroll_y: 85.0,
+            hovered_idx: None,
+            peeking: false,
+            panel_visible: true,
+            global_locked: false,
+            grid_snap_px: 12,
+            boot_ms: 20.0,
+            app_mem_mb: 7.0,
+            skins: &[],
+            wp_cfg: Some(&wp_cfg),
+            wp_user_paused: false,
+            wp_pause_reason: PauseReason::None,
+            wp_error: None,
+            wp_files: &wp_files,
+            logon_task_enabled: false,
+            reg_startup_enabled: false,
+            hotkey_failures: &[],
+            update_status: &UpdateStatus::Idle,
+        };
+        render_control_center(&mut cc, &vm, &mut cache);
+
+        let pause_hb = cc
+            .hit_boxes
+            .iter()
+            .find(|h| h.action == CcAction::ToggleWpPause)
+            .expect("pause hb");
+        let px = (pause_hb.x + pause_hb.w * 0.5) as i32;
+        let py = (pause_hb.y + pause_hb.h * 0.5) as i32;
+        assert_eq!(cc.hit_test(px, py).map(|(_, a)| a), Some(CcAction::ToggleWpPause));
+
+        for hb in &cc.hit_boxes {
+            if matches!(hb.action, CcAction::SelectWallpaper(_)) {
+                assert!(
+                    hb.y >= 126.0,
+                    "wallpaper hitbox leaked above viewport clip: y={}",
+                    hb.y
+                );
+            }
+        }
     }
 }

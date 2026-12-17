@@ -23,7 +23,8 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-RestartApplications=no
+RestartApplications=yes
+AppMutex=FastMeterSingleInstance,Local\FastMeterSingleInstance
 UninstallDisplayIcon={app}\fastmeter.exe
 ArchitecturesInstallIn64BitMode=x64compatible
 
@@ -33,8 +34,8 @@ Name: "startup"; Description: "Start {#AppName} when I sign in to Windows"; Flag
 [Files]
 ; The app is always replaced on update.
 Source: "{#ExePath}"; DestDir: "{app}"; Flags: ignoreversion
-; Optional update feed config (when bundled)
-Source: "..\assets\update.ini"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; Optional update feed config (never overwrites user-customized update.ini)
+Source: "..\installer\Output\update.ini"; DestDir: "{app}"; Flags: onlyifdoesntexist skipifsourcedoesntexist
 ; Skins and wallpapers: only copied if missing, so updates never overwrite user changes.
 Source: "..\assets\skins\*"; DestDir: "{app}\skins"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs uninsneveruninstall
 Source: "..\assets\wallpapers\*"; DestDir: "{app}\wallpapers"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs uninsneveruninstall
@@ -50,4 +51,4 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 Filename: "{app}\fastmeter.exe"; Description: "Launch {#AppName} now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{cmd}"; Parameters: "/C taskkill /F /IM fastmeter.exe"; Flags: runhidden; RunOnceId: "KillFastMeter"
+Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -Command ""$target = '{app}\fastmeter.exe'; Get-Process -Name fastmeter -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq $target }} | ForEach-Object {{ $_.CloseMainWindow() | Out-Null; Start-Sleep -Milliseconds 400; if (-not $_.HasExited) {{ Stop-Process -Id $_.Id -Force }} }}"""; Flags: runhidden; RunOnceId: "KillFastMeter"

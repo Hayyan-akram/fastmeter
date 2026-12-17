@@ -42,7 +42,6 @@ try {
 
     if (-not [string]::IsNullOrWhiteSpace($UpdateUrl)) {
         $env:FASTMETER_UPDATE_URL = $UpdateUrl
-        Set-Content -Path (Join-Path $RepoRoot "assets\update.ini") -Value "UpdateUrl=$UpdateUrl`r`n"
     }
 
     # 2. Build release binary (use temp target dir if target\release\fastmeter.exe is locked by a running instance)
@@ -78,8 +77,11 @@ try {
     Copy-Item (Join-Path $RepoRoot "assets\skins") (Join-Path $stage "skins") -Recurse -Force
     Copy-Item (Join-Path $RepoRoot "assets\wallpapers") (Join-Path $stage "wallpapers") -Recurse -Force
     Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $stage "README.md") -Force
-    if (Test-Path (Join-Path $RepoRoot "assets\update.ini")) {
-        Copy-Item (Join-Path $RepoRoot "assets\update.ini") (Join-Path $stage "update.ini") -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "installer\Output") | Out-Null
+    $stagedIni = Join-Path $RepoRoot "installer\Output\update.ini"
+    if (Test-Path $stagedIni) { Remove-Item $stagedIni -Force }
+    if (-not [string]::IsNullOrWhiteSpace($UpdateUrl)) {
+        Set-Content -Path (Join-Path $stage "update.ini") -Value "UpdateUrl=$UpdateUrl`r`n"
     }
 
     $zipPath = Join-Path $ShareDir "FastMeter-v$Version-portable.zip"

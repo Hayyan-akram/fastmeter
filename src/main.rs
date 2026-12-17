@@ -40,11 +40,30 @@ unsafe extern "system" {
         bInitialOwner: BOOL,
         lpName: *const u16,
     ) -> isize;
-    fn GetLastError() -> DWORD;
     fn CloseHandle(hObject: isize) -> BOOL;
 }
 
 const ERROR_ALREADY_EXISTS: DWORD = 183;
+
+fn enable_per_monitor_v2_dpi() {
+    type SetDpiCtxFn = unsafe extern "system" fn(isize) -> BOOL;
+    let mod_name = to_wide("user32.dll");
+    let hmod = unsafe { GetModuleHandleW(mod_name.as_ptr()) };
+    if hmod != 0 {
+        let proc = unsafe {
+            GetProcAddress(
+                hmod,
+                c"SetProcessDpiAwarenessContext".as_ptr(),
+            )
+        };
+        if !proc.is_null() {
+            let f: SetDpiCtxFn = unsafe { std::mem::transmute(proc) };
+            unsafe {
+                f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+        }
+    }
+}
 
 fn write_console(msg: &str) {
     unsafe {
@@ -88,10 +107,8 @@ fn main() {
     let boot_start = qpc_now();
     let freq = qpc_freq();
 
-    // Enable crisp Per-Monitor V2 DPI scaling immediately.
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    // Enable Per-Monitor V2 DPI scaling dynamically (never fails import on older builds).
+    enable_per_monitor_v2_dpi();
 
     let mut bench_mode = false;
     let mut probe_mode = false;
@@ -129,19 +146,29 @@ fn main() {
             "--no-wallpaper" => no_wallpaper = true,
             "--settings" | "--ui" => open_settings = true,
             "--wallpaper" => {
-                if let Some(w) = args.next() {
-                    wallpaper_pick = Some(w);
-                }
+                let Some(w) = args.next() else {
+                    write_console("Missing file argument after --wallpaper\r\n");
+                    std::process::exit(1);
+                };
+                wallpaper_pick = Some(w);
             }
             "--skins" => {
-                if let Some(p) = args.next() {
-                    skins_dir = Some(PathBuf::from(p));
-                }
+                let Some(p) = args.next() else {
+                    write_console("Missing directory argument after --skins\r\n");
+                    std::process::exit(1);
+                };
+                skins_dir = Some(PathBuf::from(p));
             }
             "--wallpapers" => {
-                if let Some(p) = args.next() {
-                    wallpapers_dir = Some(PathBuf::from(p));
-                }
+                let Some(p) = args.next() else {
+                    write_console("Missing directory argument after --wallpapers\r\n");
+                    std::process::exit(1);
+                };
+                wallpapers_dir = Some(PathBuf::from(p));
+            }
+            other if other.starts_with('-') => {
+                write_console(&format!("Unknown option: {other}\r\nRun with --help for usage.\r\n"));
+                std::process::exit(1);
             }
             _ => {}
         }
@@ -248,7 +275,7 @@ fn main() {
         let t0 = qpc_now();
         let mut sampler = metrics::SystemSampler::new(0.0);
         sampler.ensure_net_baseline();
-        sampler.refresh_devices_if_due();
+        sampler.refresh_devices_sync();
         sampler.media = media::query_media_once();
         let elapsed_ms = qpc_elapsed_ms(t0, qpc_now(), freq);
         let mut out = format!(
@@ -274,8 +301,7 @@ fn main() {
 
     if probe_desktop {
         let wp_path = wallpapers_dir.clone().unwrap_or_else(default_wallpapers_dir);
-        let _ = wallpaper::ensure_default_wallpapers(&wp_path);
-        let host = desktop_host::probe_desktop_host();
+        let host = desktop_host::probe_desktop_host_readonly();
         let list = wallpaper::list_wallpapers(&wp_path);
         let cfg = wallpaper::load_wallpaper_config(&wp_path.join("wallpaper.ini"));
         let report = format!(
@@ -307,7 +333,14 @@ fn main() {
         if mutex_handle != 0 && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
                 let cls = to_wide(app::TRAY_CLASS);
-                let tray_hwnd = FindWindowW(cls.as_ptr(), ptr::null());
+                let mut tray_hwnd = 0;
+                for _ in 0..5 {
+                    tray_hwnd = FindWindowW(cls.as_ptr(), ptr::null());
+                    if tray_hwnd != 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
                 if tray_hwnd != 0 {
                     PostMessageW(tray_hwnd, WM_OPEN_CONTROL_CENTER, 0, 0);
                 }
@@ -332,21 +365,11 @@ fn main() {
     let _ = ensure_default_skins(&skins_path);
     let wp_path = wallpapers_dir.unwrap_or_else(default_wallpapers_dir);
     let _ = wallpaper::ensure_default_wallpapers(&wp_path);
-    if no_wallpaper {
-        let ini = wp_path.join("wallpaper.ini");
-        let mut cfg = wallpaper::load_wallpaper_config(&ini);
-        cfg.enabled = false;
-        let _ = wallpaper::save_wallpaper_config(&ini, &cfg);
-    } else if let Some(pick) = wallpaper_pick {
-        let ini = wp_path.join("wallpaper.ini");
-        let mut cfg = wallpaper::load_wallpaper_config(&ini);
-        cfg.active = pick;
-        cfg.enabled = true;
-        let _ = wallpaper::save_wallpaper_config(&ini, &cfg);
-    }
 
     let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
     let mut app = Box::new(AppState::new(hinstance, skins_path, wp_path, boot_start, freq));
+    app.wp_no_wallpaper = no_wallpaper;
+    app.wp_override = wallpaper_pick;
     app.register_classes();
     app.reload_skins(true);
     let t_first_paint_ms = qpc_elapsed_ms(boot_start, qpc_now(), freq);
@@ -385,6 +408,7 @@ fn main() {
     app.create_tray_window();
     app.post_boot_init();
     app.add_tray_icon();
+    unsafe { RegisterApplicationRestart(ptr::null(), 0) };
     if open_settings {
         app.open_control_center();
     }

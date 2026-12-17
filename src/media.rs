@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,20 +88,18 @@ pub fn send_media_action(action: MediaAction) {
 pub struct MediaWatcher {
     state: Arc<Mutex<MediaState>>,
     stop: Arc<AtomicBool>,
-    nudge: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl MediaWatcher {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(MediaState::default()));
         let stop = Arc::new(AtomicBool::new(false));
-        let nudge = Arc::new(AtomicBool::new(false));
 
         let st = Arc::clone(&state);
         let sp = Arc::clone(&stop);
-        let nd = Arc::clone(&nudge);
 
-        std::thread::spawn(move || unsafe {
+        let thread = std::thread::spawn(move || unsafe {
             let hr = RoInitialize(1); // RO_INIT_MULTITHREADED
             let com_ok = hr == 0 || hr == 1; // S_OK or S_FALSE
             let mut mgr: Option<ComPtr> = None;
@@ -137,13 +136,10 @@ impl MediaWatcher {
                     }
                 }
 
-                // Sleep ~650ms in 50ms slices so nudges wake up quickly after button clicks.
-                for _ in 0..13 {
-                    if sp.load(Ordering::Relaxed) || nd.swap(false, Ordering::AcqRel) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                if sp.load(Ordering::Relaxed) {
+                    break;
                 }
+                std::thread::park_timeout(Duration::from_millis(650));
             }
 
             drop(mgr);
@@ -152,7 +148,11 @@ impl MediaWatcher {
             }
         });
 
-        Self { state, stop, nudge }
+        Self {
+            state,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     pub fn snapshot(&self) -> MediaState {
@@ -163,13 +163,19 @@ impl MediaWatcher {
     }
 
     pub fn nudge(&self) {
-        self.nudge.store(true, Ordering::Release);
+        if let Some(ref h) = self.thread {
+            h.thread().unpark();
+        }
     }
 }
 
 impl Drop for MediaWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
     }
 }
 
@@ -744,7 +750,7 @@ pub fn extract_cover_palette(pbgra: &[u8]) -> (u32, u32, u32, u32) {
     let mut neutral_w = 0.0f32;
     let mut neutral_luma = 0.0f32;
 
-    for px in pbgra.chunks_exact(4) {
+    for px in pbgra.as_chunks::<4>().0 {
         let a = px[3];
         if a < 128 {
             continue;
@@ -829,7 +835,7 @@ mod tests {
     fn test_extract_cover_palette_vibrant_and_monochrome() {
         // Dark cover with a glowing magenta-crimson core
         let mut pbgra = vec![0u8; 96 * 96 * 4];
-        for (idx, px) in pbgra.chunks_exact_mut(4).enumerate() {
+        for (idx, px) in pbgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if idx < 2200 {
                 // Vivid crimson-coral (B, G, R, A)
                 px[0] = 95;
@@ -851,7 +857,7 @@ mod tests {
 
         // Pure grayscale cover falls back to clean bright silver
         let mut gray = vec![0u8; 32 * 32 * 4];
-        for px in gray.chunks_exact_mut(4) {
+        for px in gray.as_chunks_mut::<4>().0 {
             px[0] = 90;
             px[1] = 90;
             px[2] = 90;

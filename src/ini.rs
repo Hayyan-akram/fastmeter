@@ -4,6 +4,50 @@ use crate::skin::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Read an `.ini` file cleanly with UTF-8 BOM, UTF-16 LE BOM, and UTF-16 BE BOM support.
+pub fn read_text_with_bom(path: &Path) -> std::io::Result<String> {
+    let raw = std::fs::read(path)?;
+    Ok(decode_text_bytes_with_bom(&raw))
+}
+
+pub fn decode_text_bytes_with_bom(raw: &[u8]) -> String {
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+pub fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("temp.ini");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, content.as_bytes())?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Parse all `.ini` skins found in `skins_dir` (one folder deep or direct `.ini` files).
 pub fn load_skins_from_dir(skins_dir: &Path) -> Vec<SkinConfig> {
     let mut paths = Vec::new();
@@ -12,7 +56,7 @@ pub fn load_skins_from_dir(skins_dir: &Path) -> Vec<SkinConfig> {
 
     let mut skins = Vec::with_capacity(paths.len());
     for path in paths {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Ok(content) = read_text_with_bom(&path) {
             let name = skin_display_name(skins_dir, &path);
             let skin = parse_skin_ini(&name, &path, &content);
             skins.push(skin);
@@ -65,9 +109,10 @@ struct Section {
 }
 
 pub fn parse_skin_ini(name: &str, path: &Path, input: &str) -> SkinConfig {
+    let clean = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut sections: Vec<Section> = Vec::new();
 
-    for raw_line in input.lines() {
+    for raw_line in clean.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
@@ -418,7 +463,7 @@ fn parse_meter(kv: &HashMap<String, String>) -> Option<MeterDef> {
 /// Update key/value pairs inside the `[Rainmeter]` / `[Widget]` section in-place,
 /// preserving comments, ordering, and other sections.
 pub fn update_widget_keys_in_ini(path: &Path, updates: &[(&str, String)]) -> std::io::Result<()> {
-    let content = std::fs::read_to_string(path)?;
+    let content = read_text_with_bom(path)?;
     let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
 
     let mut in_widget_sec = false;
@@ -481,13 +526,18 @@ pub fn update_widget_keys_in_ini(path: &Path, updates: &[(&str, String)]) -> std
                 insert_at += 1;
             }
         }
+    } else if !updates.is_empty() {
+        new_lines.push("[Rainmeter]".to_string());
+        for (uk, uv) in updates {
+            new_lines.push(format!("{uk}={uv}"));
+        }
     }
 
     let mut out = new_lines.join("\r\n");
     if content.ends_with('\n') || !out.is_empty() {
         out.push_str("\r\n");
     }
-    std::fs::write(path, out)
+    write_text_atomic(path, &out)
 }
 
 #[cfg(test)]
@@ -606,6 +656,29 @@ DynamicColor=1
         assert!(updated.contains("Y=20"));
         assert!(updated.contains("Enabled=0"));
         assert!(updated.contains("[MeasureCpu]\r\nMeasure=CPU"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bom_utf8_and_utf16_ini_parsing() {
+        let dir = std::env::temp_dir().join("fastmeter_test_bom_ini");
+        let _ = std::fs::create_dir_all(&dir);
+
+        let body = "[Rainmeter]\r\nWidth=220\r\nHeight=110\r\nEnabled=1\r\n";
+        let utf8_bom = [b"\xEF\xBB\xBF", body.as_bytes()].concat();
+        assert!(decode_text_bytes_with_bom(&utf8_bom).starts_with("[Rainmeter]"));
+
+        let mut utf16le = vec![0xFFu8, 0xFEu8];
+        for u in body.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        let p = dir.join("utf16.ini");
+        std::fs::write(&p, &utf16le).unwrap();
+        let decoded = read_text_with_bom(&p).unwrap();
+        let cfg = parse_skin_ini("Utf16", &p, &decoded);
+        assert_eq!(cfg.width, 220);
+        assert_eq!(cfg.height, 110);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

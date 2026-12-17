@@ -68,7 +68,7 @@ pub fn ensure_default_wallpapers(dir: &Path) -> std::io::Result<()> {
 
 pub fn load_wallpaper_config(ini_path: &Path) -> WallpaperConfig {
     let mut cfg = WallpaperConfig::default();
-    let Ok(content) = std::fs::read_to_string(ini_path) else {
+    let Ok(content) = crate::ini::read_text_with_bom(ini_path) else {
         return cfg;
     };
     for line in content.lines() {
@@ -113,7 +113,7 @@ pub fn save_wallpaper_config(ini_path: &Path, cfg: &WallpaperConfig) -> std::io:
         cfg.target_fps,
         if cfg.mute { 1 } else { 0 },
     );
-    std::fs::write(ini_path, text)
+    crate::ini::write_text_atomic(ini_path, &text)
 }
 
 pub fn list_wallpapers(dir: &Path) -> Vec<String> {
@@ -156,29 +156,43 @@ pub struct WallpaperManager {
     shared_cfg: Arc<Mutex<(WallpaperConfig, bool, u64)>>,
     shared_telemetry: Arc<Mutex<SharedTelemetryForWallpaper>>,
     last_pause_reason: Arc<AtomicU32>,
+    last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WallpaperManager {
-    pub fn start(wallpapers_dir: PathBuf, hinstance: HINSTANCE) -> Self {
+    pub fn start_with_override(
+        wallpapers_dir: PathBuf,
+        hinstance: HINSTANCE,
+        no_wallpaper: bool,
+        wallpaper_pick: Option<String>,
+    ) -> Self {
         let _ = ensure_default_wallpapers(&wallpapers_dir);
-        let config = load_wallpaper_config(&wallpapers_dir.join("wallpaper.ini"));
+        let mut config = load_wallpaper_config(&wallpapers_dir.join("wallpaper.ini"));
+        if no_wallpaper {
+            config.enabled = false;
+        } else if let Some(pick) = wallpaper_pick {
+            config.active = pick;
+            config.enabled = true;
+        }
         let shared_cfg = Arc::new(Mutex::new((config.clone(), false, 1u64)));
         let shared_telemetry = Arc::new(Mutex::new(SharedTelemetryForWallpaper::default()));
         let last_pause_reason = Arc::new(AtomicU32::new(0));
+        let last_error = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
         let sc = Arc::clone(&shared_cfg);
         let st = Arc::clone(&shared_telemetry);
         let pr = Arc::clone(&last_pause_reason);
+        let er = Arc::clone(&last_error);
         let sp = Arc::clone(&stop);
         let dir = wallpapers_dir.clone();
 
         let handle = std::thread::Builder::new()
             .name("FastMeterWallpaper".to_string())
             .spawn(move || {
-                wallpaper_thread_main(hinstance, dir, sc, st, pr, sp);
+                wallpaper_thread_main(hinstance, dir, sc, st, pr, er, sp);
             })
             .ok();
 
@@ -189,9 +203,14 @@ impl WallpaperManager {
             shared_cfg,
             shared_telemetry,
             last_pause_reason,
+            last_error,
             stop,
             handle,
         }
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn update_telemetry(&self, cpu_pct: f64, is_playing: bool) {
@@ -838,10 +857,10 @@ fn compile_hlsl(source: &str, target: &str) -> Result<ComPtr, String> {
         D3DCompile(
             source.as_ptr(),
             source.len(),
-            b"wallpaper.hlsl\0".as_ptr(),
+            c"wallpaper.hlsl".as_ptr() as *const u8,
             ptr::null(),
             ptr::null(),
-            b"main\0".as_ptr(),
+            c"main".as_ptr() as *const u8,
             target_z.as_ptr(),
             1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
             0,
@@ -1133,8 +1152,13 @@ impl VideoDecoder {
                     && !data_ptr.is_null()
                 {
                     let expected = self.width * self.height * 4;
-                    if cur_len >= expected {
-                        renderer.upload_video_frame(tex, data_ptr, self.width * 4);
+                    if cur_len >= expected && self.height > 0 {
+                        let row_stride = if cur_len.is_multiple_of(self.height) {
+                            cur_len / self.height
+                        } else {
+                            self.width * 4
+                        };
+                        renderer.upload_video_frame(tex, data_ptr, row_stride);
                     }
                     unlock_fn(buf.raw());
                 }
@@ -1157,12 +1181,12 @@ fn wallpaper_thread_main(
     shared_cfg: Arc<Mutex<(WallpaperConfig, bool, u64)>>,
     shared_telemetry: Arc<Mutex<SharedTelemetryForWallpaper>>,
     last_pause_reason: Arc<AtomicU32>,
+    last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 ) {
-    unsafe {
-        RoInitialize(1);
-        MFStartup(MF_VERSION, 0);
-    }
+    let ro_hr = unsafe { RoInitialize(1) };
+    let ro_ok = ro_hr == 0 || ro_hr == 1;
+    let mf_ok = unsafe { MFStartup(MF_VERSION, 0) } == 0;
 
     let cls_wide = to_wide(WALLPAPER_CLASS);
     let wc = WNDCLASSEXW {
@@ -1201,18 +1225,25 @@ fn wallpaper_thread_main(
     };
 
     if hwnd == 0 {
-        unsafe {
-            MFShutdown();
-            RoUninitialize();
+        if mf_ok {
+            unsafe { MFShutdown() };
+        }
+        if ro_ok {
+            unsafe { RoUninitialize() };
         }
         return;
     }
 
     let Some(mut renderer) = D3DRenderer::new(hwnd, host.width as u32, host.height as u32) else {
-        unsafe {
-            DestroyWindow(hwnd);
-            MFShutdown();
-            RoUninitialize();
+        if let Ok(mut g) = last_error.lock() {
+            *g = Some(String::from("D3D11 / DirectComposition init failed"));
+        }
+        unsafe { DestroyWindow(hwnd) };
+        if mf_ok {
+            unsafe { MFShutdown() };
+        }
+        if ro_ok {
+            unsafe { RoUninitialize() };
         }
         return;
     };
@@ -1280,9 +1311,24 @@ fn wallpaper_thread_main(
                         .unwrap_or("")
                         .to_ascii_lowercase();
                     if ext == "hlsl" {
-                        if let Ok(src) = std::fs::read_to_string(&path) {
-                            if renderer.load_shader_source(&src).is_ok() {
-                                is_shader = true;
+                        match std::fs::read_to_string(&path) {
+                            Ok(src) => match renderer.load_shader_source(&src) {
+                                Ok(()) => {
+                                    is_shader = true;
+                                    if let Ok(mut g) = last_error.lock() {
+                                        *g = None;
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut g) = last_error.lock() {
+                                        *g = Some(format!("Shader compile error ({}): {e}", cfg.active));
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                if let Ok(mut g) = last_error.lock() {
+                                    *g = Some(format!("Missing shader {}: {e}", cfg.active));
+                                }
                             }
                         }
                     } else if let Some(dec) = VideoDecoder::open(&path) {
@@ -1291,7 +1337,14 @@ fn wallpaper_thread_main(
                             unsafe { timeBeginPeriod(1) };
                             timer_1ms_active = true;
                             active_video = Some((dec, tex, srv));
+                            if let Ok(mut g) = last_error.lock() {
+                                *g = None;
+                            }
+                        } else if let Ok(mut g) = last_error.lock() {
+                            *g = Some(format!("GPU texture allocation failed for {}", cfg.active));
                         }
+                    } else if let Ok(mut g) = last_error.lock() {
+                        *g = Some(format!("Could not open video {}", cfg.active));
                     }
                 }
                 last_frame_instant = Instant::now();
@@ -1379,12 +1432,11 @@ fn wallpaper_thread_main(
                 let target_elapsed = Duration::from_nanos((pts as u64) * 100);
                 let wall_elapsed = dec.start_wall.elapsed();
                 if target_elapsed > wall_elapsed {
-                    let wait = (target_elapsed - wall_elapsed).min(Duration::from_millis(100));
-                    if wait > Duration::from_millis(2) {
-                        std::thread::sleep(wait - Duration::from_millis(2));
-                    }
-                    while dec.start_wall.elapsed() < target_elapsed {
-                        std::hint::spin_loop();
+                    let wait = (target_elapsed - wall_elapsed)
+                        .min(Duration::from_millis(100))
+                        .saturating_sub(Duration::from_millis(1));
+                    if wait >= Duration::from_millis(1) {
+                        std::thread::sleep(wait);
                     }
                 }
             } else {
@@ -1427,8 +1479,12 @@ fn wallpaper_thread_main(
     drop(renderer);
     unsafe {
         DestroyWindow(hwnd);
-        MFShutdown();
-        RoUninitialize();
+        if mf_ok {
+            MFShutdown();
+        }
+        if ro_ok {
+            RoUninitialize();
+        }
     }
     if cfg.enabled {
         restore_desktop_wallpaper();
@@ -1501,202 +1557,10 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 }
 "#;
 
-pub const SHADER_AURORA: &str = r#"// fastmeter-shader-v2
-cbuffer Params : register(b0) {
-    float2 uResolution;
-    float2 uMouse;
-    float uTime;
-    float uCpu;
-    float uPlaying;
-    float uAspect;
-};
-
-float hash(float2 p) {
-    float3 p3 = frac(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.x + p3.y) * p3.z);
-}
-
-float noise(float2 p) {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    return lerp(
-        lerp(hash(i + float2(0.0, 0.0)), hash(i + float2(1.0, 0.0)), u.x),
-        lerp(hash(i + float2(0.0, 1.0)), hash(i + float2(1.0, 1.0)), u.x),
-        u.y
-    );
-}
-
-float fbm(float2 p) {
-    float v = 0.0;
-    float a = 0.5;
-    for (int i = 0; i < 3; i++) {
-        v += a * noise(p);
-        p *= 2.03;
-        a *= 0.5;
-    }
-    return v;
-}
-
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float2 p = (uv - 0.5) * float2(uAspect, 1.0);
-    float2 m = (uMouse - 0.5) * float2(uAspect, 1.0);
-    float t = uTime * 0.16;
-
-    float3 col = lerp(float3(0.03, 0.04, 0.08), float3(0.06, 0.08, 0.15), 1.0 - uv.y);
-
-    float n1 = fbm(float2(p.x * 2.1 + t * 0.4, p.y * 1.4 - t * 0.25));
-    float n2 = fbm(float2(p.x * 3.2 - t * 0.3, p.y * 2.0 + n1 * 1.2));
-    float band1 = exp(-abs(p.y + 0.05 - (n1 - 0.5) * 0.45) * 5.2);
-    float band2 = exp(-abs(p.y - 0.18 - (n2 - 0.5) * 0.50) * 6.0);
-
-    float boost = 1.0 + uPlaying * 0.12 + uCpu * 0.18;
-    col += float3(0.08, 0.72, 0.65) * band1 * 0.62 * boost;
-    col += float3(0.28, 0.46, 0.96) * band2 * 0.52 * boost;
-    col += float3(0.55, 0.28, 0.88) * band1 * band2 * 0.65;
-
-    float cursorGlow = exp(-length(p - m) * 3.6);
-    col += float3(0.18, 0.58, 0.85) * cursorGlow * 0.18;
-
-    float vig = 1.0 - dot(p * 0.58, p * 0.58);
-    return float4(saturate(col * saturate(vig + 0.35)), 1.0);
-}
-"#;
-
-pub const SHADER_NEBULA: &str = r#"// fastmeter-shader-v2
-cbuffer Params : register(b0) {
-    float2 uResolution;
-    float2 uMouse;
-    float uTime;
-    float uCpu;
-    float uPlaying;
-    float uAspect;
-};
-
-float hash(float2 p) {
-    float3 p3 = frac(float3(p.xyx) * 0.1031);
-    p3 += dot(p3, p3.yzx + 33.33);
-    return frac((p3.x + p3.y) * p3.z);
-}
-float noise(float2 p) {
-    float2 i = floor(p);
-    float2 f = frac(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    return lerp(lerp(hash(i), hash(i + float2(1, 0)), u.x),
-                lerp(hash(i + float2(0, 1)), hash(i + float2(1, 1)), u.x), u.y);
-}
-float fbm(float2 p) {
-    float s = 0.0, a = 0.5;
-    for (int i = 0; i < 4; i++) { s += a * noise(p); p = p * 2.07 + 1.3; a *= 0.5; }
-    return s;
-}
-
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float2 p = (uv - 0.5) * float2(uAspect, 1.0);
-    float2 m = (uMouse - 0.5) * 0.12;
-    float t = uTime * 0.09;
-
-    float q = fbm(p * 1.8 + m + float2(t * 0.2, -t * 0.15));
-    float r = fbm(p * 2.4 + q * 1.3 + float2(-t * 0.18, t * 0.12));
-
-    float3 col = float3(0.025, 0.03, 0.06);
-    col = lerp(col, float3(0.10, 0.24, 0.48), smoothstep(0.25, 0.78, q));
-    col = lerp(col, float3(0.45, 0.16, 0.58), smoothstep(0.45, 0.90, r) * 0.65);
-    col += float3(0.15, 0.72, 0.85) * pow(saturate(q * r * 1.8), 3.0) * (0.7 + uCpu * 0.4 + uPlaying * 0.2);
-    return float4(saturate(col), 1.0);
-}
-"#;
-
-pub const SHADER_STARFIELD: &str = r#"// fastmeter-shader-v2
-cbuffer Params : register(b0) {
-    float2 uResolution;
-    float2 uMouse;
-    float uTime;
-    float uCpu;
-    float uPlaying;
-    float uAspect;
-};
-
-float hash21(float2 p) {
-    p = frac(p * float2(234.34, 435.345));
-    p += dot(p, p + 34.23);
-    return frac(p.x * p.y);
-}
-
-float starLayer(float2 uv, float scale, float t) {
-    float2 gv = frac(uv * scale) - 0.5;
-    float2 id = floor(uv * scale);
-    float col = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            float2 offs = float2(x, y);
-            float n = hash21(id + offs);
-            float2 pos = offs + float2(n, frac(n * 34.0)) - 0.5;
-            float d = length(gv - pos);
-            float size = frac(n * 345.32);
-            float twinkle = 0.65 + 0.35 * sin(t * 2.5 + n * 6.28);
-            float m = smoothstep(0.055 * size + 0.008, 0.0, d) * twinkle;
-            col += m;
-        }
-    }
-    return col;
-}
-
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float2 p = (uv - 0.5) * float2(uAspect, 1.0);
-    float2 m = (uMouse - 0.5) * 0.18;
-    float t = uTime * 0.22;
-
-    float3 col = lerp(float3(0.018, 0.024, 0.05), float3(0.035, 0.055, 0.11), 1.0 - uv.y);
-    float s1 = starLayer(p + m * 0.4 + float2(t * 0.015, 0.0), 8.0, uTime);
-    float s2 = starLayer(p + m * 0.8 + float2(t * 0.03, 0.01), 15.0, uTime + 1.7);
-    float s3 = starLayer(p + m * 1.2 + float2(t * 0.05, -0.01), 26.0, uTime + 3.1);
-
-    col += float3(0.65, 0.82, 1.0) * s1 * 0.9;
-    col += float3(0.85, 0.92, 1.0) * s2 * 0.65;
-    col += float3(0.55, 0.72, 0.95) * s3 * 0.45;
-    return float4(saturate(col), 1.0);
-}
-"#;
-
-pub const SHADER_CYBERGRID: &str = r#"// fastmeter-shader-v2
-cbuffer Params : register(b0) {
-    float2 uResolution;
-    float2 uMouse;
-    float uTime;
-    float uCpu;
-    float uPlaying;
-    float uAspect;
-};
-
-float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float2 p = (uv - 0.5) * float2(uAspect, 1.0);
-    float horizon = 0.08;
-    float3 col = lerp(float3(0.03, 0.03, 0.08), float3(0.11, 0.05, 0.22), smoothstep(-0.1, 0.5, -p.y));
-
-    if (p.y > horizon) {
-        float2 gp = float2(p.x / (p.y - horizon + 0.04), 1.0 / (p.y - horizon + 0.04));
-        gp.y += uTime * 0.9;
-        gp.x += (uMouse.x - 0.5) * 0.8;
-
-        float2 grid = abs(frac(gp * 0.85 - 0.5) - 0.5) / (fwidth(gp * 0.85) + 0.001);
-        float lineVal = 1.0 - min(min(grid.x, grid.y), 1.0);
-        float fade = exp(-(p.y - horizon) * 2.2);
-        col += float3(0.18, 0.72, 0.98) * lineVal * (0.35 + fade * 0.65);
-    } else {
-        float2 sunP = p - float2((uMouse.x - 0.5) * 0.15, horizon - 0.14);
-        float sun = smoothstep(0.19, 0.182, length(sunP));
-        float stripes = smoothstep(0.2, 0.6, frac(sunP.y * 28.0));
-        float3 sunCol = lerp(float3(0.98, 0.35, 0.48), float3(0.98, 0.75, 0.28), saturate((-sunP.y + 0.18) * 3.0));
-        col += sunCol * sun * lerp(1.0, stripes, smoothstep(-0.08, 0.16, sunP.y));
-    }
-
-    float hGlow = exp(-abs(p.y - horizon) * 22.0);
-    col += float3(0.35, 0.78, 1.0) * hGlow * (0.75 + uCpu * 0.35 + uPlaying * 0.2);
-    return float4(saturate(col), 1.0);
-}
-"#;
+pub const SHADER_AURORA: &str = include_str!("../assets/wallpapers/Aurora.hlsl");
+pub const SHADER_NEBULA: &str = include_str!("../assets/wallpapers/Nebula.hlsl");
+pub const SHADER_STARFIELD: &str = include_str!("../assets/wallpapers/Starfield.hlsl");
+pub const SHADER_CYBERGRID: &str = include_str!("../assets/wallpapers/CyberGrid.hlsl");
 
 #[cfg(test)]
 mod tests {
@@ -1743,6 +1607,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GPU/DirectComposition display session"]
     fn d3d11_and_dcomp_render_smoke() {
         let hinst = unsafe { GetModuleHandleW(ptr::null()) };
         let cls = to_wide("FastMeterTestD3DWnd");

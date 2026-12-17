@@ -1,0 +1,3 @@
+# Copy this file to update.ini next to fastmeter.exe if you host a custom update feed.
+# Must use https://.
+# UpdateUrl=https://github.com/<owner>/<repo>/releases/latest/download/version.json
