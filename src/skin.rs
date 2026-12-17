@@ -151,6 +151,8 @@ pub enum BatteryField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetUnit {
     Auto,
+    Bits,
+    Mbps,
     KB,
     MB,
 }

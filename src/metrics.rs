@@ -47,7 +47,7 @@ pub struct SystemSampler {
     prev_net_in: u64,
     prev_net_out: u64,
     prev_net_qpc: i64,
-    prev_net_if: Option<u32>,
+    prev_net_sig: u64,
     qpc_freq_val: i64,
     net_in_bps: f64,
     net_out_bps: f64,
@@ -71,7 +71,7 @@ impl SystemSampler {
             prev_net_in: 0,
             prev_net_out: 0,
             prev_net_qpc: 0,
-            prev_net_if: None,
+            prev_net_sig: 0,
             qpc_freq_val: qpc_freq().max(1),
             net_in_bps: 0.0,
             net_out_bps: 0.0,
@@ -141,10 +141,11 @@ impl SystemSampler {
 
         let mut total_in: u64 = 0;
         let mut total_out: u64 = 0;
+        let mut active_sig: u64 = 0;
         let mut best_if_idx = 0u32;
         let has_best = unsafe { GetBestInterface(0x0808_0808, &mut best_if_idx) } == 0;
-        let mut primary_match: Option<(u32, String, String, u64, u64)> = None;
-        let mut fallback_match: Option<(u8, u32, String, String, u64, u64)> = None;
+        let mut primary_match: Option<(String, String)> = None;
+        let mut fallback_match: Option<(u8, String, String)> = None;
 
         unsafe {
             let count = (*table).NumEntries as usize;
@@ -157,69 +158,65 @@ impl SystemSampler {
                 if (row.InterfaceAndOperStatusFlags & 0x02) != 0 {
                     continue;
                 }
-                // Only count hardware/physical interfaces when available to avoid double counting.
+                // Only count hardware/physical interfaces to avoid double counting virtual filters.
                 if (row.InterfaceAndOperStatusFlags & 0x01) == 0 {
                     continue;
                 }
-                total_in = total_in.saturating_add(row.InOctets);
-                total_out = total_out.saturating_add(row.OutOctets);
 
                 if row.MediaConnectState == 1 {
+                    total_in = total_in.saturating_add(row.InOctets);
+                    total_out = total_out.saturating_add(row.OutOctets);
+                    active_sig = active_sig.wrapping_mul(31).wrapping_add(row.InterfaceIndex as u64 + 1);
+
                     let (kind, name, rank) = classify_net_row(row);
                     if has_best && row.InterfaceIndex == best_if_idx {
-                        primary_match =
-                            Some((row.InterfaceIndex, kind, name, row.InOctets, row.OutOctets));
+                        primary_match = Some((kind, name));
                     } else if fallback_match
                         .as_ref()
                         .is_none_or(|(best_r, ..)| rank > *best_r)
                     {
-                        fallback_match = Some((
-                            rank,
-                            row.InterfaceIndex,
-                            kind,
-                            name,
-                            row.InOctets,
-                            row.OutOctets,
-                        ));
+                        fallback_match = Some((rank, kind, name));
                     }
                 }
             }
             FreeMibTable(table as *mut _);
         }
 
-        let (selected_if, net_in_octets, net_out_octets) =
-            if let Some((if_idx, k, n, rx, tx)) = primary_match {
-                self.net_type = k;
-                self.net_name = n;
-                (Some(if_idx), rx, tx)
-            } else if let Some((_, if_idx, k, n, rx, tx)) = fallback_match {
-                self.net_type = k;
-                self.net_name = n;
-                (Some(if_idx), rx, tx)
-            } else {
-                self.net_type = String::from("Offline");
-                self.net_name = String::from("Disconnected");
-                (None, total_in, total_out)
-            };
+        if let Some((k, n)) = primary_match {
+            self.net_type = k;
+            self.net_name = n;
+        } else if let Some((_, k, n)) = fallback_match {
+            self.net_type = k;
+            self.net_name = n;
+        } else {
+            self.net_type = String::from("Offline");
+            self.net_name = String::from("Disconnected");
+        }
 
         let now_qpc = qpc_now();
-        if self.net_initialized && self.prev_net_if == selected_if && now_qpc > self.prev_net_qpc {
-            let dt = (now_qpc - self.prev_net_qpc) as f64 / (self.qpc_freq_val as f64);
-            if dt > 0.05 {
-                let d_in = net_in_octets.saturating_sub(self.prev_net_in);
-                let d_out = net_out_octets.saturating_sub(self.prev_net_out);
-                self.net_in_bps = (d_in as f64) / dt;
-                self.net_out_bps = (d_out as f64) / dt;
-            }
-        } else {
+        if !self.net_initialized || self.prev_net_sig != active_sig || now_qpc <= self.prev_net_qpc {
             self.net_in_bps = 0.0;
             self.net_out_bps = 0.0;
+            self.prev_net_in = total_in;
+            self.prev_net_out = total_out;
+            self.prev_net_qpc = now_qpc;
+            self.prev_net_sig = active_sig;
+            self.net_initialized = true;
+            return;
         }
-        self.prev_net_in = net_in_octets;
-        self.prev_net_out = net_out_octets;
-        self.prev_net_qpc = now_qpc;
-        self.prev_net_if = selected_if;
-        self.net_initialized = true;
+
+        // Integrate across full >= 0.85s windows so high-frequency widget ticks (e.g. 33ms audio)
+        // never chop NDIS counter updates into noisy/zeroed 200ms slices.
+        let dt = (now_qpc - self.prev_net_qpc) as f64 / (self.qpc_freq_val as f64);
+        if dt >= 0.85 {
+            let d_in = total_in.saturating_sub(self.prev_net_in);
+            let d_out = total_out.saturating_sub(self.prev_net_out);
+            self.net_in_bps = (d_in as f64) / dt;
+            self.net_out_bps = (d_out as f64) / dt;
+            self.prev_net_in = total_in;
+            self.prev_net_out = total_out;
+            self.prev_net_qpc = now_qpc;
+        }
     }
 }
 
@@ -560,6 +557,19 @@ pub fn format_net_speed(bytes_per_sec: f64, unit: NetUnit) -> String {
     match unit {
         NetUnit::KB => format!("{:.0} KB/s", bytes_per_sec / 1024.0),
         NetUnit::MB => format!("{:.2} MB/s", bytes_per_sec / (1024.0 * 1024.0)),
+        NetUnit::Mbps => format!("{:.1} Mbps", bytes_per_sec * 8.0 / 1_000_000.0),
+        NetUnit::Bits => {
+            let bits = bytes_per_sec * 8.0;
+            if bits < 1_000.0 {
+                format!("{:.0} bps", bits)
+            } else if bits < 1_000_000.0 {
+                format!("{:.0} Kbps", bits / 1_000.0)
+            } else if bits < 1_000_000_000.0 {
+                format!("{:.1} Mbps", bits / 1_000_000.0)
+            } else {
+                format!("{:.2} Gbps", bits / 1_000_000_000.0)
+            }
+        }
         NetUnit::Auto => {
             if bytes_per_sec < 1024.0 {
                 format!("{:.0} B/s", bytes_per_sec)
@@ -753,6 +763,9 @@ mod tests {
             format_net_speed(2.5 * 1024.0 * 1024.0, NetUnit::Auto),
             "2.5 MB/s"
         );
+        assert_eq!(format_net_speed(10_000_000.0, NetUnit::Mbps), "80.0 Mbps");
+        assert_eq!(format_net_speed(10_000_000.0, NetUnit::Bits), "80.0 Mbps");
+        assert_eq!(format_net_speed(25_000.0, NetUnit::Bits), "200 Kbps");
         assert_eq!(format_uptime(90061), "1d 1h 1m");
     }
 

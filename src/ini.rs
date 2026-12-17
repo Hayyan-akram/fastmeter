@@ -298,8 +298,10 @@ fn parse_measure(name: &str, kv: &HashMap<String, String>) -> Option<MeasureDef>
 
 fn parse_net_unit(s: Option<&str>) -> NetUnit {
     match s.unwrap_or("Auto").trim().to_ascii_lowercase().as_str() {
-        "kb" | "kbps" => NetUnit::KB,
-        "mb" | "mbps" => NetUnit::MB,
+        "bits" | "autobits" | "bps" | "kbps" => NetUnit::Bits,
+        "mbps" => NetUnit::Mbps,
+        "kb" | "kbs" => NetUnit::KB,
+        "mb" | "mbs" => NetUnit::MB,
         _ => NetUnit::Auto,
     }
 }
