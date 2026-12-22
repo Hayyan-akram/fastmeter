@@ -615,6 +615,22 @@ unsafe extern "system" {
     pub fn GlobalLock(hMem: isize) -> *mut c_void;
     pub fn GlobalUnlock(hMem: isize) -> BOOL;
     pub fn GlobalFree(hMem: isize) -> isize;
+    pub fn CreateWaitableTimerExW(
+        lpTimerAttributes: *const c_void,
+        lpTimerName: *const u16,
+        dwFlags: DWORD,
+        dwDesiredAccess: DWORD,
+    ) -> isize;
+    pub fn SetWaitableTimer(
+        hTimer: isize,
+        lpDueTime: *const i64,
+        lPeriod: i32,
+        pfnCompletionRoutine: *const c_void,
+        lpArgToCompletionRoutine: *mut c_void,
+        fResume: BOOL,
+    ) -> BOOL;
+    pub fn WaitForSingleObject(hHandle: isize, dwMilliseconds: DWORD) -> DWORD;
+    pub fn CloseHandle(hObject: isize) -> BOOL;
 }
 
 #[repr(C)]
@@ -1265,6 +1281,27 @@ pub struct D3D11_MAPPED_SUBRESOURCE {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct D3D11_SHADER_RESOURCE_VIEW_DESC {
+    pub Format: UINT,
+    pub ViewDimension: i32,
+    pub MostDetailedMip: UINT,
+    pub MipLevels: UINT,
+    pub _pad: [UINT; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D11_BOX {
+    pub left: UINT,
+    pub top: UINT,
+    pub front: UINT,
+    pub right: UINT,
+    pub bottom: UINT,
+    pub back: UINT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PROPVARIANT_I64 {
     pub vt: u16,
     pub wReserved1: u16,
@@ -1322,6 +1359,10 @@ unsafe extern "system" {
     pub fn MFShutdown() -> i32;
     pub fn MFCreateAttributes(ppMFAttributes: *mut *mut c_void, cInitialSize: UINT) -> i32;
     pub fn MFCreateMediaType(ppMFType: *mut *mut c_void) -> i32;
+    pub fn MFCreateDXGIDeviceManager(
+        resetToken: *mut UINT,
+        ppDeviceManager: *mut *mut c_void,
+    ) -> i32;
 }
 
 #[link(name = "mfreadwrite")]
