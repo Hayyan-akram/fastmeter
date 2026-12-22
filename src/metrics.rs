@@ -54,6 +54,9 @@ pub struct SystemSampler {
     net_initialized: bool,
     pub net_type: String,
     pub net_name: String,
+    wlan_cache_guid: GUID,
+    wlan_cache_ssid: Option<String>,
+    wlan_cache_qpc: i64,
 
     pub devices: Vec<ConnectedDevice>,
     pub media: MediaState,
@@ -78,6 +81,14 @@ impl SystemSampler {
             net_initialized: false,
             net_type: String::from("Checking"),
             net_name: String::from("..."),
+            wlan_cache_guid: GUID {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            },
+            wlan_cache_ssid: None,
+            wlan_cache_qpc: 0,
             devices: Vec::new(),
             media: MediaState::default(),
             boot_ms,
@@ -168,7 +179,21 @@ impl SystemSampler {
                     total_out = total_out.saturating_add(row.OutOctets);
                     active_sig = active_sig.wrapping_mul(31).wrapping_add(row.InterfaceIndex as u64 + 1);
 
-                    let (kind, name, rank) = classify_net_row(row);
+                    let mut ssid_opt: Option<&str> = None;
+                    if row.Type == 71 {
+                        let now_qpc = qpc_now();
+                        let stale = self.wlan_cache_guid != row.InterfaceGuid
+                            || self.wlan_cache_qpc == 0
+                            || ((now_qpc - self.wlan_cache_qpc) as f64 / self.qpc_freq_val as f64)
+                                >= 3.0;
+                        if stale {
+                            self.wlan_cache_ssid = query_wifi_ssid(&row.InterfaceGuid);
+                            self.wlan_cache_guid = row.InterfaceGuid;
+                            self.wlan_cache_qpc = now_qpc;
+                        }
+                        ssid_opt = self.wlan_cache_ssid.as_deref();
+                    }
+                    let (kind, name, rank) = classify_net_row(row, ssid_opt);
                     if has_best && row.InterfaceIndex == best_if_idx {
                         primary_match = Some((kind, name));
                     } else if fallback_match
@@ -432,14 +457,13 @@ pub fn evaluate_measures(
     }
 }
 
-fn classify_net_row(row: &MIB_IF_ROW2) -> (String, String, u8) {
+fn classify_net_row(row: &MIB_IF_ROW2, cached_ssid: Option<&str>) -> (String, String, u8) {
     let alias = utf16_z_to_string(&row.Alias);
     let desc = utf16_z_to_string(&row.Description);
     let combined = format!("{} {}", alias, desc).to_ascii_lowercase();
 
     if row.Type == 71 {
-        let ssid = query_wifi_ssid(&row.InterfaceGuid);
-        let name = ssid.unwrap_or_else(|| {
+        let name = cached_ssid.map(str::to_string).unwrap_or_else(|| {
             if alias.is_empty() { "Wi-Fi".to_string() } else { alias }
         });
         return ("Wi-Fi".to_string(), name, 3);

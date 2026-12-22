@@ -294,6 +294,8 @@ const D3D11_TEXTURE_ADDRESS_CLAMP: i32 = 3;
 const D3D11_COMPARISON_NEVER: i32 = 1;
 const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: DWORD = 0x0000_0002;
 const TIMER_ALL_ACCESS: DWORD = 0x001F_0003;
+const QS_ALLINPUT: DWORD = 0x04FF;
+const MWMO_INPUTAVAILABLE: DWORD = 0x0004;
 
 const MF_VERSION: DWORD = 0x0002_0070;
 const MF_SOURCE_READER_FIRST_VIDEO_STREAM: DWORD = 0xFFFF_FFFC;
@@ -305,6 +307,12 @@ const IID_IDXGI_DEVICE: GUID = GUID {
     data2: 0x1377,
     data3: 0x44E6,
     data4: [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C],
+};
+const IID_IDXGI_DEVICE1: GUID = GUID {
+    data1: 0x77DB_970F,
+    data2: 0x6276,
+    data3: 0x48BA,
+    data4: [0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C],
 };
 const IID_IDXGI_FACTORY2: GUID = GUID {
     data1: 0x50C8_3A1C,
@@ -465,6 +473,16 @@ enum VideoSurface {
     },
 }
 
+fn pump_wallpaper_messages() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, 0, 0, 0, 1 /* PM_REMOVE */) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 struct HighResTimer(isize);
 
 impl HighResTimer {
@@ -480,22 +498,46 @@ impl HighResTimer {
         Self(h)
     }
 
-    fn sleep(&self, dur: Duration) {
+    /// Wait up to `dur` while pumping Win32 messages immediately via `MsgWaitForMultipleObjectsEx`
+    /// so desktop child windows parented under Explorer (`Progman`) never stall shell broadcasts.
+    fn sleep_pumping(&self, dur: Duration) {
         if dur.is_zero() {
             return;
         }
+        let deadline = Instant::now() + dur;
         if self.0 != 0 {
             let ticks_100ns = -((dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
             unsafe {
-                if SetWaitableTimer(self.0, &ticks_100ns, 0, ptr::null(), ptr::null_mut(), FALSE)
-                    != 0
-                {
-                    WaitForSingleObject(self.0, 200);
-                    return;
+                SetWaitableTimer(self.0, &ticks_100ns, 0, ptr::null(), ptr::null_mut(), FALSE);
+            }
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let rem_ms = (rem.as_millis() as DWORD).clamp(1, 200);
+                let res = unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        1,
+                        &self.0,
+                        rem_ms,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                };
+                if res == 1 {
+                    pump_wallpaper_messages();
+                } else {
+                    break;
                 }
             }
+            return;
         }
-        std::thread::sleep(dur);
+        while Instant::now() < deadline {
+            pump_wallpaper_messages();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(rem.min(Duration::from_millis(8)));
+        }
     }
 }
 
@@ -579,6 +621,13 @@ impl D3DRenderer {
         };
 
         let dxgi_dev = unsafe { device.qi(&IID_IDXGI_DEVICE) }?;
+        if let Some(dxgi_dev1) = unsafe { device.qi(&IID_IDXGI_DEVICE1) } {
+            unsafe {
+                type SetMaxLatFn = unsafe extern "system" fn(*mut c_void, UINT) -> i32;
+                let f: SetMaxLatFn = std::mem::transmute(dxgi_dev1.vfn(12));
+                f(dxgi_dev1.raw(), 1);
+            }
+        }
         let mut adapter_raw = ptr::null_mut();
         unsafe {
             type GetAdapterFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
@@ -611,7 +660,7 @@ impl D3DRenderer {
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 3,
+            BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1787,13 +1836,7 @@ fn wallpaper_thread_main(
     let mut pause_reason = PauseReason::None;
 
     while !stop.load(Ordering::Relaxed) {
-        let mut pump = MSG::default();
-        unsafe {
-            while PeekMessageW(&mut pump, 0, 0, 0, 1 /* PM_REMOVE */) != 0 {
-                TranslateMessage(&pump);
-                DispatchMessageW(&pump);
-            }
-        }
+        pump_wallpaper_messages();
 
         // Check config updates
         if let Ok(g) = shared_cfg.lock() {
@@ -1867,7 +1910,7 @@ fn wallpaper_thread_main(
 
         if !cfg.enabled {
             last_pause_reason.store(1, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(180));
+            wait_timer.sleep_pumping(Duration::from_millis(180));
             continue;
         }
 
@@ -1893,7 +1936,7 @@ fn wallpaper_thread_main(
 
         if pause_reason != PauseReason::None {
             was_paused = true;
-            std::thread::sleep(Duration::from_millis(180));
+            wait_timer.sleep_pumping(Duration::from_millis(180));
             last_frame_instant = Instant::now();
             continue;
         }
@@ -1935,7 +1978,7 @@ fn wallpaper_thread_main(
 
         if let Some((ref mut dec, ref mut surface)) = active_video {
             let eff_cap_fps: Option<u32> = if on_battery && cfg.throttle_on_battery {
-                Some(24)
+                Some(15)
             } else if cfg.target_fps > 0 && cfg.target_fps < refresh_hz {
                 Some(cfg.target_fps)
             } else {
@@ -1966,7 +2009,8 @@ fn wallpaper_thread_main(
                         _pad0: 0.0,
                         _pad1: 0.0,
                     };
-                    renderer.render_frame(&params, Some(surface), 1);
+                    // DirectComposition is always composited on DWM VSync; PTS sleep paces frames cleanly.
+                    renderer.render_frame(&params, Some(surface), 0);
                     last_video_render = Instant::now();
                 }
 
@@ -1974,14 +2018,14 @@ fn wallpaper_thread_main(
                 let wall_elapsed = dec.start_wall.elapsed();
                 if target_elapsed > wall_elapsed + Duration::from_millis(1) {
                     let wait = (target_elapsed - wall_elapsed).min(Duration::from_millis(100));
-                    wait_timer.sleep(wait);
+                    wait_timer.sleep_pumping(wait);
                 } else if wall_elapsed > target_elapsed + Duration::from_millis(80) {
                     // Re-anchor instead of running a zero-sleep catch-up loop after stalls/sleep.
                     dec.start_wall = Instant::now() - target_elapsed;
-                    wait_timer.sleep(Duration::from_millis(4));
+                    wait_timer.sleep_pumping(Duration::from_millis(4));
                 }
             } else {
-                wait_timer.sleep(Duration::from_millis(16));
+                wait_timer.sleep_pumping(Duration::from_millis(16));
             }
         } else if is_shader {
             let sync_interval: UINT = if on_battery && cfg.throttle_on_battery {
@@ -2009,7 +2053,7 @@ fn wallpaper_thread_main(
             // Pure DXGI VSync pacing — zero sleep() jitter!
             renderer.render_frame(&params, None, sync_interval);
         } else {
-            std::thread::sleep(Duration::from_millis(180));
+            wait_timer.sleep_pumping(Duration::from_millis(180));
         }
     }
 
