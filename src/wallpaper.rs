@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WallpaperConfig {
     pub enabled: bool,
     pub active: String,
@@ -220,12 +220,23 @@ impl WallpaperManager {
         }
     }
 
+    /// Saves and publishes the config. Media reloads only if `enabled` or `active`
+    /// changed; the worker picks up every other setting live.
     pub fn sync_config(&mut self) {
+        self.publish_config(false);
+    }
+
+    fn publish_config(&mut self, force_reload: bool) {
         let _ = save_wallpaper_config(&self.wallpapers_dir.join("wallpaper.ini"), &self.config);
         if let Ok(mut g) = self.shared_cfg.lock() {
+            let reload = force_reload
+                || g.0.enabled != self.config.enabled
+                || g.0.active != self.config.active;
             g.0 = self.config.clone();
             g.1 = self.user_paused;
-            g.2 = g.2.wrapping_add(1);
+            if reload {
+                g.2 = g.2.wrapping_add(1);
+            }
         }
     }
 
@@ -233,7 +244,8 @@ impl WallpaperManager {
         self.config.active = name.to_string();
         self.config.enabled = true;
         self.user_paused = false;
-        self.sync_config();
+        // Picking a wallpaper always reloads it, even if it is already the active one.
+        self.publish_config(true);
     }
 
     pub fn toggle_enabled(&mut self) {
@@ -1874,23 +1886,24 @@ fn wallpaper_thread_main(
     while !stop.load(Ordering::Relaxed) {
         pump_wallpaper_messages();
 
-        // Read the pause flag every pass, but reload only on a new config generation.
-        // Copy everything out so the lock is released before any slow work.
-        let mut update = None;
+        // Read pause and settings every pass, but reload only on a new generation.
+        // The lock is released before any slow work.
+        let mut reload = false;
         if let Ok(g) = shared_cfg.lock() {
-            if g.1 != user_paused {
+            if g.1 != user_paused || g.0 != cfg {
                 user_paused = g.1;
+                if g.0 != cfg {
+                    cfg = g.0.clone();
+                }
                 // Apply now instead of waiting for the next 400 ms pause check.
                 last_pause_check = Instant::now() - Duration::from_secs(1);
             }
             if g.2 != seen_gen {
-                update = Some((g.0.clone(), g.2));
+                seen_gen = g.2;
+                reload = true;
             }
         }
-        if let Some((new_cfg, generation)) = update {
-            cfg = new_cfg;
-            seen_gen = generation;
-
+        if reload {
             active_video = None;
             is_shader = false;
             last_video_pts_100ns = None;
@@ -2227,10 +2240,10 @@ pub const SHADER_CYBERGRID: &str = include_str!("../assets/wallpapers/CyberGrid.
 mod tests {
     use super::*;
 
-    #[test]
-    fn toggle_pause_does_not_request_reload() {
-        let mut mgr = WallpaperManager {
-            wallpapers_dir: PathBuf::new(),
+    /// Manager with no worker thread, so only the shared state is exercised.
+    fn test_manager(wallpapers_dir: PathBuf) -> WallpaperManager {
+        WallpaperManager {
+            wallpapers_dir,
             config: WallpaperConfig::default(),
             user_paused: false,
             shared_cfg: Arc::new(Mutex::new((WallpaperConfig::default(), false, 1))),
@@ -2239,7 +2252,40 @@ mod tests {
             last_error: Arc::default(),
             stop: Arc::default(),
             handle: None,
-        };
+        }
+    }
+
+    #[test]
+    fn only_media_changes_request_reload() {
+        // sync_config writes wallpaper.ini, so keep it out of the repo.
+        let dir = std::env::temp_dir().join(format!("fastmeter-wp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut mgr = test_manager(dir.clone());
+        let generation = |m: &WallpaperManager| m.shared_cfg.lock().unwrap().2;
+
+        mgr.config.pause_on_fullscreen = !mgr.config.pause_on_fullscreen;
+        mgr.sync_config();
+        mgr.config.throttle_on_battery = !mgr.config.throttle_on_battery;
+        mgr.sync_config();
+        mgr.config.pause_on_battery = !mgr.config.pause_on_battery;
+        mgr.sync_config();
+        assert_eq!(generation(&mgr), 1);
+        assert_eq!(mgr.shared_cfg.lock().unwrap().0, mgr.config);
+
+        mgr.toggle_enabled();
+        assert_eq!(generation(&mgr), 2);
+        let same = mgr.config.active.clone();
+        mgr.set_active(&same);
+        assert_eq!(generation(&mgr), 3);
+        mgr.set_active("Nebula.hlsl");
+        assert_eq!(generation(&mgr), 4);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn toggle_pause_does_not_request_reload() {
+        let mut mgr = test_manager(PathBuf::new());
         for expected in [true, false] {
             mgr.toggle_pause();
             let g = mgr.shared_cfg.lock().unwrap();
