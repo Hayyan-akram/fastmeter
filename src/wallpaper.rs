@@ -917,9 +917,7 @@ impl D3DRenderer {
 
     fn create_video_surface(&self, w: u32, h: u32, nv12: bool) -> Option<VideoSurface> {
         if nv12 {
-            if let Some(surface) = self.create_nv12_video_surface(w, h) {
-                return Some(surface);
-            }
+            return self.create_nv12_video_surface(w, h);
         }
         self.create_video_texture(w, h)
             .map(|(tex, srv)| VideoSurface::Rgba { tex, srv })
