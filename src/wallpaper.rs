@@ -243,7 +243,11 @@ impl WallpaperManager {
 
     pub fn toggle_pause(&mut self) {
         self.user_paused = !self.user_paused;
-        self.sync_config();
+        // Publish only the pause flag. Leaving the generation alone keeps the decoder,
+        // video surface and playback position alive.
+        if let Ok(mut g) = self.shared_cfg.lock() {
+            g.1 = self.user_paused;
+        }
     }
 
     pub fn current_pause_reason(&self) -> PauseReason {
@@ -1870,16 +1874,21 @@ fn wallpaper_thread_main(
     while !stop.load(Ordering::Relaxed) {
         pump_wallpaper_messages();
 
-        // Check config updates. Copy them out so the lock is released at the end of
-        // this statement, before any media open or shader compile.
-        let update = shared_cfg
-            .lock()
-            .ok()
-            .filter(|g| g.2 != seen_gen)
-            .map(|g| (g.0.clone(), g.1, g.2));
-        if let Some((new_cfg, paused, generation)) = update {
+        // Read the pause flag every pass, but reload only on a new config generation.
+        // Copy everything out so the lock is released before any slow work.
+        let mut update = None;
+        if let Ok(g) = shared_cfg.lock() {
+            if g.1 != user_paused {
+                user_paused = g.1;
+                // Apply now instead of waiting for the next 400 ms pause check.
+                last_pause_check = Instant::now() - Duration::from_secs(1);
+            }
+            if g.2 != seen_gen {
+                update = Some((g.0.clone(), g.2));
+            }
+        }
+        if let Some((new_cfg, generation)) = update {
             cfg = new_cfg;
-            user_paused = paused;
             seen_gen = generation;
 
             active_video = None;
@@ -2217,6 +2226,26 @@ pub const SHADER_CYBERGRID: &str = include_str!("../assets/wallpapers/CyberGrid.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_pause_does_not_request_reload() {
+        let mut mgr = WallpaperManager {
+            wallpapers_dir: PathBuf::new(),
+            config: WallpaperConfig::default(),
+            user_paused: false,
+            shared_cfg: Arc::new(Mutex::new((WallpaperConfig::default(), false, 1))),
+            shared_telemetry: Arc::default(),
+            last_pause_reason: Arc::default(),
+            last_error: Arc::default(),
+            stop: Arc::default(),
+            handle: None,
+        };
+        for expected in [true, false] {
+            mgr.toggle_pause();
+            let g = mgr.shared_cfg.lock().unwrap();
+            assert_eq!((g.1, g.2), (expected, 1));
+        }
+    }
 
     #[test]
     fn compile_all_builtin_shaders() {
